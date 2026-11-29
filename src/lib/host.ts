@@ -5,10 +5,15 @@
  * is only useful if it can turn them back into a link to the real object:
  *
  *   reviews                              -> Service in the current namespace
- *   reviews.prod                         -> Service `reviews` in namespace `prod`
+ *   reviews.prod                         -> Service `reviews` in namespace `prod` (DNS only, see below)
  *   reviews.prod.svc.cluster.local       -> the same, fully qualified
  *   prod/reviews.prod.svc.cluster.local  -> namespace-scoped form used by Sidecar egress
  *   *.example.com                        -> external wildcard, not a cluster Service
+ *
+ * `reviews.prod` reaches the Service through Kubernetes DNS, so it still gets a
+ * link, but Istio does not expand it: only a host with no dot is qualified with
+ * the rule's namespace. Whether a rule applies is decided by
+ * `hostMatchesService`, which follows Istio.
  */
 
 export interface ParsedHost {
@@ -106,7 +111,21 @@ function looksLikePublicDomain(host: string): boolean {
   return COMMON_TLDS.has(last.toLowerCase());
 }
 
-/** Whether a DestinationRule/VirtualService host targets the given Service. */
+/**
+ * The hostname Istio reads a rule's host as. Like `ResolveShortnameToFQDN` in
+ * pilot, only a host without a dot is qualified with the rule's namespace;
+ * anything dotted, `reviews.prod` included, is taken literally.
+ */
+function istioHostname(host: string, hostNamespace?: string): string | undefined {
+  if (host.includes('.')) return host;
+  return hostNamespace ? serviceFqdn(host, hostNamespace) : undefined;
+}
+
+/**
+ * Whether a DestinationRule/VirtualService/ServiceEntry host targets the given
+ * Service, as Istio resolves it. `reviews.prod` does not: Istio keeps it as the
+ * literal name `reviews.prod`, which is not the Service's hostname.
+ */
 export function hostMatchesService(
   host: string,
   serviceName: string,
@@ -123,7 +142,8 @@ export function hostMatchesService(
     const suffix = parsed.raw.replace(/^[^/]*\//, '').slice(1); // drop scope and leading '*'
     return `${serviceName}.${serviceNamespace}${CLUSTER_SUFFIX}`.endsWith(suffix);
   }
-  return parsed.serviceName === serviceName && parsed.namespace === serviceNamespace;
+  const hostname = istioHostname(parsed.raw.replace(/^[^/]*\//, ''), hostNamespace);
+  return hostname === serviceFqdn(serviceName, serviceNamespace);
 }
 
 /**
