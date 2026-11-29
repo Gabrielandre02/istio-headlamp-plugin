@@ -11,6 +11,7 @@ import {
   workloadPods,
 } from '../lib/mesh';
 import { namespaces, pods, services, waypoints } from './fixtures';
+import { unreadable, withDefaultTag, withoutDefaultTag } from './injectorFixtures';
 
 const ns = (name: string) => namespaces.find(n => n.metadata.name === name);
 const svc = (name: string) => services.find(s => s.metadata.name === name);
@@ -35,6 +36,135 @@ describe('namespaceMeshState', () => {
 
   it('does not treat istio-system itself as enrolled', () => {
     expect(namespaceMeshState(asObj(ns('istio-system'))).mode).toBe('out-of-mesh');
+  });
+
+  // The unrevisioned webhook and a `default` revision tag both select
+  // istio.io/rev=default, so it is a revision like any other (#30).
+  it.each(['default', 'canary', '1-30-1'])('reports sidecar for istio.io/rev=%s', rev => {
+    expect(namespaceMeshState(labelled({ 'istio.io/rev': rev }))).toEqual({
+      mode: 'sidecar',
+      reason: `namespace labelled istio.io/rev=${rev}`,
+      revision: rev,
+    });
+  });
+
+  it('lets istio-injection=disabled win over istio.io/rev', () => {
+    const state = namespaceMeshState(
+      labelled({ 'istio.io/rev': 'default', 'istio-injection': 'disabled' })
+    );
+    expect(state.mode).toBe('out-of-mesh');
+  });
+
+  it('names istio-injection=enabled as the reason when both labels are set', () => {
+    const state = namespaceMeshState(
+      labelled({ 'istio.io/rev': 'default', 'istio-injection': 'enabled' })
+    );
+    expect(state).toMatchObject({ mode: 'sidecar', revision: 'default' });
+    expect(state.reason).toContain('istio-injection=enabled');
+  });
+
+  it('keeps ambient ahead of istio.io/rev=default', () => {
+    const state = namespaceMeshState(
+      labelled({ 'istio.io/rev': 'default', 'istio.io/dataplane-mode': 'ambient' })
+    );
+    expect(state).toMatchObject({ mode: 'ambient', revision: 'default' });
+  });
+
+  it('flags a pod without a proxy in an istio.io/rev=default namespace as needing a restart', () => {
+    const plain = asObj({ metadata: { name: 'app', namespace: 'apps' }, spec: { containers: [] } });
+    const state = podMeshState(plain, labelled({ 'istio.io/rev': 'default' }));
+    expect(state.mode).toBe('out-of-mesh');
+    expect(state.reason).toContain('restart required');
+  });
+});
+
+function labelled(labels: Record<string, string>) {
+  return asObj({ metadata: { name: 'apps', labels } });
+}
+
+const plainPod = () =>
+  asObj({ metadata: { name: 'app', namespace: 'apps' }, spec: { containers: [] } });
+
+// The labels only ask for injection; whether it happens is up to the injector
+// webhooks, read here from a kind cluster with and without the default tag.
+describe('namespaceMeshState with the injector webhooks', () => {
+  const revDefault = labelled({ 'istio.io/rev': 'default' });
+
+  it('reports sidecar when an injector selects the namespace', () => {
+    expect(namespaceMeshState(revDefault, withDefaultTag)).toEqual({
+      mode: 'sidecar',
+      reason: 'namespace labelled istio.io/rev=default',
+      revision: 'default',
+    });
+    expect(
+      namespaceMeshState(labelled({ 'istio-injection': 'enabled' }), withDefaultTag).mode
+    ).toBe('sidecar');
+  });
+
+  it('reports out of mesh when no injector selects istio.io/rev=default', () => {
+    const state = namespaceMeshState(revDefault, withoutDefaultTag);
+    expect(state).toMatchObject({ mode: 'out-of-mesh', revision: 'default' });
+    expect(state.reason).toBe(
+      'namespace labelled istio.io/rev=default, but no sidecar injector webhook selects this namespace'
+    );
+  });
+
+  it('reports out of mesh for a revision with no webhook', () => {
+    expect(namespaceMeshState(labelled({ 'istio.io/rev': 'canary' }), withDefaultTag).mode).toBe(
+      'out-of-mesh'
+    );
+  });
+
+  it('keeps sidecar but says so when the injectors could not be read', () => {
+    expect(namespaceMeshState(revDefault, unreadable)).toEqual({
+      mode: 'sidecar',
+      reason: 'namespace labelled istio.io/rev=default (sidecar injector not verified)',
+      revision: 'default',
+      injectorUnverified: true,
+    });
+  });
+
+  // A present istio-injection label, even an empty one, keeps the revision
+  // webhooks from selecting the namespace; the labels alone say as much.
+  it.each([undefined, withDefaultTag])(
+    'explains why istio-injection="" stops istio.io/rev=default (injectors: %#)',
+    injectors => {
+      const state = namespaceMeshState(
+        labelled({ 'istio.io/rev': 'default', 'istio-injection': '' }),
+        injectors
+      );
+      expect(state).toEqual({
+        mode: 'out-of-mesh',
+        reason:
+          'namespace labelled istio-injection="", which keeps istio.io/rev=default from selecting a revision',
+      });
+    }
+  );
+
+  it('names istio-injection=disabled as the reason on its own', () => {
+    expect(namespaceMeshState(labelled({ 'istio-injection': 'disabled' }))).toEqual({
+      mode: 'out-of-mesh',
+      reason: 'namespace labelled istio-injection=disabled',
+    });
+  });
+
+  it('gives no restart hint when no injector would add the sidecar', () => {
+    const state = podMeshState(plainPod(), revDefault, withoutDefaultTag);
+    expect(state.mode).toBe('out-of-mesh');
+    expect(state.reason).not.toContain('restart');
+    expect(state.reason).toContain('no sidecar injector webhook selects');
+  });
+
+  it('keeps the restart hint, marked unverified, when the injectors are unreadable', () => {
+    const state = podMeshState(plainPod(), revDefault, unreadable);
+    expect(state.mode).toBe('out-of-mesh');
+    expect(state.reason).toContain('restart required?');
+    expect(state.reason).toContain('sidecar injector not verified');
+  });
+
+  it('passes the injectors through to a workload’s pods', () => {
+    const state = workloadMeshState([plainPod()], revDefault, withoutDefaultTag);
+    expect(state?.reason).toContain('no sidecar injector webhook selects');
   });
 });
 

@@ -7,6 +7,7 @@ import { EnumChip, MeshBadge } from '../components/common/Badges';
 import { Mono, SpecTable } from '../components/detail/Table';
 import { useMeshStatus, useRootNamespace } from '../lib/detect';
 import { hostMatchesService } from '../lib/host';
+import { useSidecarInjectors } from '../lib/injection';
 import { REVISION, USE_WAYPOINT } from '../lib/labels';
 import { namespaceMeshState, podMeshState, proxyContainer, resolveWaypoint } from '../lib/mesh';
 import { policiesForService } from '../lib/servicePolicies';
@@ -186,8 +187,9 @@ export function PodIstioSection({ resource }: { resource: KubeObject }) {
   const namespace = resource.metadata.namespace ?? '';
   const [namespaces] = K8s.ResourceClasses.Namespace.useList();
   const ns = (namespaces ?? []).find(n => n.metadata.name === namespace) ?? null;
+  const injectors = useSidecarInjectors();
 
-  const state = podMeshState(resource, ns as any);
+  const state = podMeshState(resource, ns as any, injectors);
   const waypoint = resolveWaypoint(resource, ns as any);
   const unknown = waypointUnknown(resource, namespaces, ns);
 
@@ -244,7 +246,9 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
   const rootNamespace = useRootNamespace();
   const [rootPeerAuths] = PeerAuthentication.useList({ namespace: rootNamespace });
 
-  const state = namespaceMeshState(resource);
+  const injectors = useSidecarInjectors();
+
+  const state = namespaceMeshState(resource, injectors);
   const waypoint = resolveWaypoint(resource, resource);
 
   const nsWide = (peerAuths ?? []).find(p => p.attachmentKind === 'namespace');

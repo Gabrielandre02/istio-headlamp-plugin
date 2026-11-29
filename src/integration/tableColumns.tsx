@@ -2,6 +2,7 @@ import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { Typography } from '@mui/material';
 import { MeshBadge } from '../components/common/Badges';
+import { useSidecarInjectors } from '../lib/injection';
 import {
   namespaceMeshState,
   namespaceOf,
@@ -23,7 +24,8 @@ function PodMeshCell({ pod }: { pod: KubeObject }) {
   // react-query dedupes this across every cell in the table.
   const [namespaces] = K8s.ResourceClasses.Namespace.useList();
   const ns = namespaceOf(pod, namespaces);
-  return <MeshBadge state={podMeshState(pod, ns as any)} />;
+  const injectors = useSidecarInjectors();
+  return <MeshBadge state={podMeshState(pod, ns as any, injectors)} />;
 }
 
 function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
@@ -33,6 +35,7 @@ function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
   // Headlamp's workload page lists every pod for its charts, so this reads
   // the same cached list instead of asking again for each row.
   const [pods, podsError] = K8s.ResourceClasses.Pod.useList();
+  const injectors = useSidecarInjectors();
 
   const dash = (
     <Typography variant="body2" color="text.disabled">
@@ -42,7 +45,7 @@ function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
   // A CronJob has no selector and never runs pods of its own.
   if (!(workload.jsonData as any)?.spec?.selector) return dash;
 
-  const state = pods && workloadMeshState(workloadPods(workload, pods), ns as any);
+  const state = pods && workloadMeshState(workloadPods(workload, pods), ns as any, injectors);
   if (state) return <MeshBadge state={state} />;
   // A failed list can still hold the pods of the namespaces that answered, so
   // finding none here does not mean the workload has none.

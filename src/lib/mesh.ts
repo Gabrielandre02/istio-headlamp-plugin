@@ -1,4 +1,5 @@
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
+import { injectionCheck, InjectorState } from './injectionParse';
 import {
   APP_NAME,
   DATAPLANE_MODE,
@@ -25,6 +26,11 @@ export interface MeshState {
   revision?: string;
   /** `2/3` when only some of a workload's pods are in this mode. */
   share?: string;
+  /**
+   * The labels ask for injection but no injector webhook could be read to
+   * confirm one selects the namespace.
+   */
+  injectorUnverified?: boolean;
 }
 
 type Labels = Record<string, string> | undefined;
@@ -38,13 +44,17 @@ function annotationsOf(obj: KubeObject | undefined | null): Labels {
 }
 
 /**
- * Mesh state of a namespace, from its labels alone.
+ * Mesh state of a namespace, from its labels and, when given, the sidecar
+ * injector webhooks that would have to select it.
  *
  * Ambient and sidecar labels can both be present; Istio gives ambient
  * precedence only when the workload has no injected sidecar, so at the
  * namespace level we report the ambiguity rather than guessing.
  */
-export function namespaceMeshState(ns: KubeObject | undefined | null): MeshState {
+export function namespaceMeshState(
+  ns: KubeObject | undefined | null,
+  injectors?: InjectorState | null
+): MeshState {
   // A namespace we could not read is not a namespace without labels. Plenty of
   // accounts cannot list namespaces cluster-wide, and reporting those
   // workloads as out of the mesh is a confident answer drawn from nothing.
@@ -67,17 +77,47 @@ export function namespaceMeshState(ns: KubeObject | undefined | null): MeshState
   if (dataplane === 'none') {
     return { mode: 'out-of-mesh', reason: `namespace labelled ${DATAPLANE_MODE}=none` };
   }
-  if (injection === 'enabled' || (rev && rev !== 'default' && injection !== 'disabled')) {
+  // The revision webhooks require istio-injection to be absent, so any other
+  // value, an empty one included, keeps istio.io/rev from selecting anything.
+  if (injection !== undefined && injection !== 'enabled') {
+    const shown = `${SIDECAR_INJECTION}=${injection === '' ? '""' : injection}`;
     return {
-      mode: 'sidecar',
-      reason:
-        injection === 'enabled'
-          ? `namespace labelled ${SIDECAR_INJECTION}=enabled`
-          : `namespace labelled ${REVISION}=${rev}`,
-      revision: rev,
+      mode: 'out-of-mesh',
+      reason: rev
+        ? `namespace labelled ${shown}, which keeps ${REVISION}=${rev} from selecting a revision`
+        : `namespace labelled ${shown}`,
     };
   }
-  return { mode: 'out-of-mesh', reason: 'no Istio namespace labels' };
+  // `default` is a revision tag like any other, not "no revision": the
+  // unrevisioned webhook and a `default` tag both select istio.io/rev=default.
+  if (injection !== 'enabled' && !rev) {
+    return { mode: 'out-of-mesh', reason: 'no Istio namespace labels' };
+  }
+
+  const reason =
+    injection === 'enabled'
+      ? `namespace labelled ${SIDECAR_INJECTION}=enabled`
+      : `namespace labelled ${REVISION}=${rev}`;
+  // The labels only ask for injection; a webhook has to select the namespace.
+  // A revision-only install with no `default` tag selects istio.io/rev=default
+  // with nothing, and a revision that was removed selects nothing either.
+  switch (injectionCheck(labels, ns.cluster, injectors)) {
+    case 'not-selected':
+      return {
+        mode: 'out-of-mesh',
+        reason: `${reason}, but no sidecar injector webhook selects this namespace`,
+        revision: rev,
+      };
+    case 'unverified':
+      return {
+        mode: 'sidecar',
+        reason: `${reason} (sidecar injector not verified)`,
+        revision: rev,
+        injectorUnverified: true,
+      };
+    default:
+      return { mode: 'sidecar', reason, revision: rev };
+  }
 }
 
 /**
@@ -101,7 +141,8 @@ export function proxyContainer(pod: KubeObject): { name?: string; image?: string
  */
 export function podMeshState(
   pod: KubeObject | undefined | null,
-  namespace?: KubeObject | null
+  namespace?: KubeObject | null,
+  injectors?: InjectorState | null
 ): MeshState {
   if (!pod) return { mode: 'unknown', reason: 'pod not loaded' };
 
@@ -126,7 +167,7 @@ export function podMeshState(
     return { mode: 'ambient', reason: `pod labelled ${DATAPLANE_MODE}=ambient` };
   }
 
-  const nsState = namespaceMeshState(namespace);
+  const nsState = namespaceMeshState(namespace, injectors);
   if (nsState.mode === 'unknown') {
     // The pod itself said nothing and the namespace is unreadable, so the only
     // honest answer is that we do not know.
@@ -153,7 +194,9 @@ export function podMeshState(
     // label or was never restarted. Worth flagging rather than claiming mesh.
     return {
       mode: 'out-of-mesh',
-      reason: 'namespace enables injection but this pod has no sidecar (restart required?)',
+      reason: nsState.injectorUnverified
+        ? 'namespace labels ask for injection but this pod has no sidecar (restart required? sidecar injector not verified)'
+        : 'namespace enables injection but this pod has no sidecar (restart required?)',
     };
   }
   return { mode: 'out-of-mesh', reason: nsState.reason };
@@ -299,9 +342,10 @@ const MODE_ORDER: MeshMode[] = ['sidecar', 'ambient', 'infra', 'out-of-mesh', 'u
  */
 export function workloadMeshState(
   pods: KubeObject[],
-  namespace?: KubeObject | null
+  namespace?: KubeObject | null,
+  injectors?: InjectorState | null
 ): MeshState | undefined {
-  const states = pods.map(pod => podMeshState(pod, namespace));
+  const states = pods.map(pod => podMeshState(pod, namespace, injectors));
   const mode = MODE_ORDER.find(m => states.some(s => s.mode === m));
   if (!mode) return undefined;
 

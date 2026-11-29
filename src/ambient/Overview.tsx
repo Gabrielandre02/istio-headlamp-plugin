@@ -8,6 +8,7 @@ import { ChipList } from '../components/common/SpecSection';
 import { Mono, SpecTable } from '../components/detail/Table';
 import { istiodVersion, managedStatusNote } from '../lib/controlPlaneParse';
 import { useIstioCrds, useMeshStatus } from '../lib/detect';
+import { useSidecarInjectors } from '../lib/injection';
 import { WAYPOINT_FOR } from '../lib/labels';
 import { namespaceMeshState, resolveWaypoint } from '../lib/mesh';
 
@@ -19,11 +20,12 @@ export function MeshOverview() {
   const status = useMeshStatus();
   const { crds } = useIstioCrds();
   const [namespaces] = K8s.ResourceClasses.Namespace.useList();
+  const injectors = useSidecarInjectors();
 
   const enrolment = useMemo(() => {
     const rows = (namespaces ?? []).map(ns => ({
       ns,
-      state: namespaceMeshState(ns),
+      state: namespaceMeshState(ns, injectors),
       waypoint: resolveWaypoint(ns as any, ns as any),
     }));
     return {
@@ -32,7 +34,7 @@ export function MeshOverview() {
       sidecar: rows.filter(r => r.state.mode === 'sidecar').length,
       out: rows.filter(r => r.state.mode === 'out-of-mesh').length,
     };
-  }, [namespaces]);
+  }, [namespaces, injectors]);
 
   if (
     !status.controlPlaneLoading &&
