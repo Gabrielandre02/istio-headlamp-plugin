@@ -46,7 +46,7 @@ export function registerIstioPlugin() {
   registerSidebarEntry({
     name: `${ROOT}-waypoints`,
     label: 'Waypoints',
-    icon: 'mdi:signpost-right',
+    icon: 'mdi:sign-direction',
     url: `${ROUTE_PREFIX}/waypoints`,
     parent: ROOT,
   });
