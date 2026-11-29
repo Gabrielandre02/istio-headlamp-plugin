@@ -86,13 +86,33 @@ export interface InjectorState {
   /** The webhook list has not answered yet. */
   loading: boolean;
   injectors: NamespaceInjector[];
+  /** Clusters whose webhook list failed (403, 5xx). */
+  unreadableClusters?: string[];
+  /** A failure that names no cluster, so no cluster's list can be trusted. */
+  unreadable?: boolean;
+}
+
+/**
+ * Which clusters' webhook lists failed, from a `useList()` result's errors.
+ * A 404 cannot happen for this core API and is ignored like elsewhere.
+ */
+export function failedClusters(errors: unknown[]): { clusters: string[]; unattributed: boolean } {
+  const failed = errors.filter(error => error && (error as { status?: number }).status !== 404) as {
+    cluster?: string;
+  }[];
+  return {
+    clusters: [...new Set(failed.map(error => error.cluster).filter((c): c is string => !!c))],
+    unattributed: failed.some(error => !error.cluster),
+  };
 }
 
 /**
  * - `unchecked`: no webhook data yet, so the labels are all there is.
- * - `unverified`: no Istio injector could be read for this cluster, usually
- *   because listing MutatingWebhookConfigurations is not permitted.
- * - `selected` / `not-selected`: an injector does or does not select the labels.
+ * - `unverified`: this cluster's webhooks could not be read, usually because
+ *   listing MutatingWebhookConfigurations is not permitted.
+ * - `selected` / `not-selected`: an injector does or does not select the
+ *   labels. A list that answered with no Istio injector at all is
+ *   `not-selected`: nothing there will inject.
  */
 export type InjectionCheck = 'unchecked' | 'unverified' | 'selected' | 'not-selected';
 
@@ -103,10 +123,10 @@ export function injectionCheck(
 ): InjectionCheck {
   if (!state || state.loading) return 'unchecked';
   const here = state.injectors.filter(injector => injector.cluster === cluster);
-  // A cluster always has Istio's webhooks when it injects at all, deactivated
-  // ones included, so finding none means they could not be read.
-  if (here.length === 0) return 'unverified';
-  return here.some(injector => selectorMatches(injector.namespaceSelector, labels))
-    ? 'selected'
-    : 'not-selected';
+  if (here.some(injector => selectorMatches(injector.namespaceSelector, labels))) {
+    return 'selected';
+  }
+  const failed =
+    state.unreadable || (cluster !== undefined && state.unreadableClusters?.includes(cluster));
+  return failed ? 'unverified' : 'not-selected';
 }

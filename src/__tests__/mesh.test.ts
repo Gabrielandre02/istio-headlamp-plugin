@@ -103,10 +103,35 @@ describe('namespaceMeshState with the injector webhooks', () => {
 
   it('reports out of mesh when no injector selects istio.io/rev=default', () => {
     const state = namespaceMeshState(revDefault, withoutDefaultTag);
-    expect(state).toMatchObject({ mode: 'out-of-mesh', revision: 'default' });
+    expect(state).toMatchObject({
+      mode: 'out-of-mesh',
+      revision: 'default',
+      injectorMissing: true,
+    });
     expect(state.reason).toBe(
       'namespace labelled istio.io/rev=default, but no sidecar injector webhook selects this namespace'
     );
+  });
+
+  // The Namespace page uses the flag to say "install the revision" rather than
+  // "add a label"; a namespace with no labels at all must not get it.
+  it('flags only a labelled namespace that no injector selects', () => {
+    expect(namespaceMeshState(labelled({}), withoutDefaultTag).injectorMissing).toBeUndefined();
+    expect(namespaceMeshState(revDefault, withDefaultTag).injectorMissing).toBeUndefined();
+    expect(namespaceMeshState(revDefault, unreadable).injectorMissing).toBeUndefined();
+    expect(
+      namespaceMeshState(
+        labelled({ 'istio.io/rev': 'default', 'istio-injection': 'disabled' }),
+        withoutDefaultTag
+      ).injectorMissing
+    ).toBeUndefined();
+  });
+
+  // The webhook list answered but holds no Istio injector, for example after
+  // the last control plane was removed: nothing will inject.
+  it('reports out of mesh when the webhooks were read and none is Istio’s', () => {
+    const state = namespaceMeshState(revDefault, { loading: false, injectors: [] });
+    expect(state).toMatchObject({ mode: 'out-of-mesh', injectorMissing: true });
   });
 
   it('reports out of mesh for a revision with no webhook', () => {

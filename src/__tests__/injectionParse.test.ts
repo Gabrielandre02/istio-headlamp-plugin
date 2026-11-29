@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  failedClusters,
   injectionCheck,
   InjectorState,
   namespaceInjectors,
@@ -122,8 +123,40 @@ describe('injectionCheck', () => {
     const state: InjectorState = {
       loading: false,
       injectors: namespaceInjectors([{ cluster: 'a', jsonData: defaultTag }]),
+      unreadableClusters: ['c'],
     };
     expect(injectionCheck({ 'istio.io/rev': 'default' }, 'a', state)).toBe('selected');
-    expect(injectionCheck({ 'istio.io/rev': 'default' }, 'b', state)).toBe('unverified');
+    // Cluster b answered and has no Istio injector: nothing there injects.
+    expect(injectionCheck({ 'istio.io/rev': 'default' }, 'b', state)).toBe('not-selected');
+    // Cluster c's list failed.
+    expect(injectionCheck({ 'istio.io/rev': 'default' }, 'c', state)).toBe('unverified');
+  });
+
+  // The last Istio injector was deleted and the list answered: the labelled
+  // namespace gets no sidecar, which is what the warning is for.
+  it('reads a list that answered with no Istio injector as not selected', () => {
+    const state: InjectorState = {
+      loading: false,
+      injectors: namespaceInjectors([{ jsonData: unrelated }]),
+    };
+    expect(injectionCheck({ 'istio.io/rev': 'default' }, undefined, state)).toBe('not-selected');
+  });
+});
+
+describe('failedClusters', () => {
+  it('names the clusters whose list failed and ignores 404', () => {
+    expect(
+      failedClusters([
+        { status: 403, cluster: 'a' },
+        { status: 500, cluster: 'b' },
+        { status: 404, cluster: 'c' },
+        null,
+        { status: 403, cluster: 'a' },
+      ])
+    ).toEqual({ clusters: ['a', 'b'], unattributed: false });
+  });
+
+  it('flags a failure that names no cluster', () => {
+    expect(failedClusters([{ status: 403 }])).toEqual({ clusters: [], unattributed: true });
   });
 });

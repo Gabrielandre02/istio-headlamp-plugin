@@ -4,11 +4,46 @@ import { Alert, Box, Chip, Typography } from '@mui/material';
 import { useMemo } from 'react';
 import { ChipList } from '../components/common/SpecSection';
 import { Mono, SpecTable } from '../components/detail/Table';
+import { isIncomplete, ListState, listState } from '../lib/access';
 import { useMeshStatus } from '../lib/detect';
 import { USE_WAYPOINT, WAYPOINT_FOR } from '../lib/labels';
 import { resolveWaypoint } from '../lib/mesh';
 import { AuthorizationPolicy } from '../resources/security';
-import { WaypointSection } from './Overview';
+import { WaypointSection, waypointsEmptyText } from './Overview';
+
+/**
+ * One coverage cell: what was found, and whether the list behind it was
+ * complete. A partial list keeps what it found and says more may exist.
+ */
+function Coverage({
+  items,
+  state,
+  children,
+}: {
+  items: unknown[];
+  state: ListState;
+  /** Renders the items when there are any. */
+  children: React.ReactNode;
+}) {
+  const incomplete = isIncomplete(state);
+  if (items.length === 0) {
+    return (
+      <Typography component="span" variant="body2" color="text.disabled">
+        {state === 'loading' ? 'loading…' : incomplete ? 'unknown — not readable' : 'none'}
+      </Typography>
+    );
+  }
+  return (
+    <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.25 }}>
+      {children}
+      {incomplete && (
+        <Typography variant="caption" color="text.secondary">
+          may be incomplete — some not readable
+        </Typography>
+      )}
+    </Box>
+  );
+}
 
 interface Coverage {
   waypointKey: string;
@@ -25,11 +60,27 @@ interface Coverage {
  * do with kubectl, so it belongs in the UI.
  */
 export function WaypointsPage() {
-  const { waypoints, ambientEnabled, ztunnelUnknown, dataPlaneForbiddenNamespaces, loading } =
-    useMeshStatus();
-  const [namespaces] = K8s.ResourceClasses.Namespace.useList();
-  const [services] = K8s.ResourceClasses.Service.useList();
-  const [policies] = AuthorizationPolicy.useList();
+  const {
+    waypoints,
+    ambientEnabled,
+    ztunnelUnknown,
+    dataPlaneForbiddenNamespaces,
+    loading,
+    gatewayListState,
+  } = useMeshStatus();
+  const nsQuery = K8s.ResourceClasses.Namespace.useList();
+  const svcQuery = K8s.ResourceClasses.Service.useList();
+  const apQuery = AuthorizationPolicy.useList();
+  const [namespaces] = nsQuery;
+  const [services] = svcQuery;
+  const [policies] = apQuery;
+  // A refused list comes back empty; reading that as "nothing enrolled" or "no
+  // policies" is a claim the data does not support.
+  const states = {
+    namespaces: listState(nsQuery),
+    services: listState(svcQuery),
+    policies: listState(apQuery),
+  };
 
   const coverage = useMemo(() => {
     const map = new Map<string, Coverage>();
@@ -109,9 +160,11 @@ export function WaypointsPage() {
     };
   });
 
-  const orphaned = rows.filter(
-    r => r.coverage.services.length === 0 && r.coverage.namespaces.length === 0
-  );
+  // Only a waypoint whose enrolments could all be read can be called orphaned.
+  const orphaned =
+    states.namespaces !== 'complete' || states.services !== 'complete'
+      ? []
+      : rows.filter(r => r.coverage.services.length === 0 && r.coverage.namespaces.length === 0);
 
   return (
     <Box sx={{ pt: 3, pb: 6 }}>
@@ -134,7 +187,7 @@ export function WaypointsPage() {
         </Box>
       )}
 
-      <WaypointSection waypoints={waypoints} />
+      <WaypointSection waypoints={waypoints} state={gatewayListState} />
 
       <SectionBox title="Coverage">
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
@@ -142,7 +195,7 @@ export function WaypointsPage() {
         </Typography>
         <SpecTable
           items={rows}
-          emptyText="No waypoints deployed."
+          emptyText={waypointsEmptyText(gatewayListState)}
           columns={[
             {
               label: 'Waypoint',
@@ -164,30 +217,33 @@ export function WaypointsPage() {
             },
             {
               label: 'Namespaces enrolled',
-              render: r => <ChipList items={r.coverage.namespaces} emptyText="none" />,
+              render: r => (
+                <Coverage items={r.coverage.namespaces} state={states.namespaces}>
+                  <ChipList items={r.coverage.namespaces} />
+                </Coverage>
+              ),
             },
             {
               label: 'Services explicitly enrolled',
               render: r => (
-                <ChipList
-                  items={r.coverage.services.map(s => `${s.namespace}/${s.name}`)}
-                  emptyText="none"
-                />
+                <Coverage items={r.coverage.services} state={states.services}>
+                  <ChipList items={r.coverage.services.map(s => `${s.namespace}/${s.name}`)} />
+                </Coverage>
               ),
             },
             {
               label: 'L7 policies attached',
               render: r =>
-                r.policies.length === 0 ? (
+                r.policies.length === 0 && states.policies === 'complete' ? (
                   <Chip size="small" label="none" variant="outlined" />
                 ) : (
-                  <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.25 }}>
+                  <Coverage items={r.policies} state={states.policies}>
                     {r.policies.map(p => (
                       <Mono key={p.metadata.uid}>
                         {p.metadata.namespace}/{p.metadata.name} ({p.action})
                       </Mono>
                     ))}
-                  </Box>
+                  </Coverage>
                 ),
             },
           ]}

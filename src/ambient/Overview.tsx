@@ -6,6 +6,7 @@ import { ReactNode, useMemo } from 'react';
 import { MeshBadge } from '../components/common/Badges';
 import { ChipList } from '../components/common/SpecSection';
 import { Mono, SpecTable } from '../components/detail/Table';
+import { isIncomplete, ListState } from '../lib/access';
 import { istiodVersion, managedStatusNote } from '../lib/controlPlaneParse';
 import { useIstioCrds, useMeshStatus } from '../lib/detect';
 import { useSidecarInjectors } from '../lib/injection';
@@ -228,7 +229,7 @@ export function MeshOverview() {
         />
       </SectionBox>
 
-      <WaypointSection waypoints={status.waypoints} />
+      <WaypointSection waypoints={status.waypoints} state={status.gatewayListState} />
 
       <SectionBox title="Installed Istio APIs">
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
@@ -248,16 +249,48 @@ export function MeshOverview() {
   );
 }
 
-export function WaypointSection({ waypoints }: { waypoints: any[] }) {
+export const WAYPOINTS_UNREADABLE =
+  'Unknown — Gateways are not readable, so waypoints cannot be listed.';
+
+/** What an empty waypoint list means, given how far the Gateway list got. */
+export function waypointsEmptyText(state: ListState): string {
+  if (state === 'loading') return 'Loading waypoints…';
+  if (isIncomplete(state)) return WAYPOINTS_UNREADABLE;
+  // No claim about what is enforced: sidecars enforce L7 policy with no
+  // waypoint at all.
+  return 'No waypoints deployed.';
+}
+
+export function WaypointSection({
+  waypoints,
+  state,
+}: {
+  waypoints: any[];
+  /** How far the Gateway list can be trusted. */
+  state: ListState;
+}) {
+  const incomplete = isIncomplete(state);
   return (
-    <SectionBox title={`Waypoints (${waypoints.length})`}>
+    <SectionBox
+      title={
+        // A count is only a total when every scope answered.
+        incomplete
+          ? `Waypoints${waypoints.length ? ` (${waypoints.length} readable)` : ''}`
+          : `Waypoints (${waypoints.length})`
+      }
+    >
       <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
         Waypoints are Gateways of class <Mono>istio-waypoint</Mono>. They provide the L7 features
         that ztunnel does not: HTTP-level authorization, routing and telemetry.
       </Typography>
+      {incomplete && waypoints.length > 0 && (
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+          Some Gateways are not readable, so more waypoints may exist.
+        </Typography>
+      )}
       <SpecTable
         items={waypoints}
-        emptyText="No waypoints deployed. Only L4 policy is enforced in this mesh."
+        emptyText={waypointsEmptyText(state)}
         columns={[
           {
             label: 'Name',

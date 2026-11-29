@@ -4,6 +4,7 @@
  * Kept free of Headlamp and React imports so the rule can be tested without a
  * cluster; the hook in ./controlPlane.ts wires it to the API.
  */
+import type { ListState } from './access';
 import { ISTIO_SYSTEM_NAMESPACE, KUBE_SYSTEM_NAMESPACE } from './labels';
 
 const ISTIOD_APP = 'istiod';
@@ -29,6 +30,16 @@ export function controlPlaneNamespace(istiods: { metadata: { namespace?: string 
     return ISTIO_SYSTEM_NAMESPACE;
   }
   return namespaces.sort()[0];
+}
+
+/**
+ * Whether the control-plane namespace is known rather than the fallback: an
+ * istiod was found, or the lookup answered everywhere and found none. A lookup
+ * that failed, with a 403 or a 500 alike, may have missed an istiod outside
+ * `istio-system`.
+ */
+export function controlPlaneNamespaceKnown(istiodFound: boolean, lookup: ListState): boolean {
+  return istiodFound || lookup === 'complete';
 }
 
 /**

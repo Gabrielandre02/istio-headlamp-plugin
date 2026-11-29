@@ -1,6 +1,6 @@
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { useMemo } from 'react';
-import { InjectorState, namespaceInjectors } from './injectionParse';
+import { failedClusters, InjectorState, namespaceInjectors } from './injectionParse';
 
 /** Not in Headlamp's ResourceClasses, so declared here like ControlPlaneRevision. */
 class MutatingWebhookConfiguration extends KubeObject<any> {
@@ -12,12 +12,22 @@ class MutatingWebhookConfiguration extends KubeObject<any> {
 
 /**
  * The Istio webhooks that inject sidecars by namespace. Listing them is
- * cluster-scoped and often not permitted; a failed read leaves the injectors
- * empty, which `injectionCheck` reports as unverified rather than as none.
+ * cluster-scoped and often not permitted; the clusters whose list failed are
+ * recorded so `injectionCheck` reports them as unverified rather than as
+ * having no injector.
  */
 export function useSidecarInjectors(): InjectorState {
-  const [items, error] = MutatingWebhookConfiguration.useList();
+  const query = MutatingWebhookConfiguration.useList();
+  const { items, error, errors } = query;
   // While Headlamp probes the API the list is null with no error yet.
   const loading = items === null && !error;
-  return useMemo(() => ({ loading, injectors: namespaceInjectors(items) }), [loading, items]);
+  return useMemo(() => {
+    const failed = failedClusters([error, ...(errors ?? [])]);
+    return {
+      loading,
+      injectors: namespaceInjectors(items),
+      unreadableClusters: failed.clusters,
+      unreadable: failed.unattributed,
+    };
+  }, [loading, items, error, errors]);
 }

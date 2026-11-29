@@ -1,7 +1,9 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { useMemo } from 'react';
+import { listState } from './access';
 import {
   controlPlaneNamespace,
+  controlPlaneNamespaceKnown,
   forbiddenDataPlaneNamespaces,
   isIstiod,
   ISTIOD_SELECTOR,
@@ -18,10 +20,13 @@ export function useControlPlaneNamespace(): {
   namespace: string;
   loading: boolean;
   unknown: boolean;
+  /** `namespace` was found, not the fallback; see `controlPlaneNamespaceKnown`. */
+  known: boolean;
   forbiddenNamespaces: string[];
 } {
   const query = K8s.ResourceClasses.Deployment.useList({ labelSelector: ISTIOD_SELECTOR });
   const [istiods] = query;
+  const lookup = listState(query);
 
   return useMemo(() => {
     const errors = query.errors ?? [];
@@ -31,7 +36,8 @@ export function useControlPlaneNamespace(): {
       namespace: controlPlaneNamespace(istiods ?? []),
       loading: query.isLoading,
       unknown: !query.isLoading && !istiodFound && forbidden,
+      known: controlPlaneNamespaceKnown(istiodFound, lookup),
       forbiddenNamespaces: forbiddenDataPlaneNamespaces(errors),
     };
-  }, [istiods, query.errors, query.isLoading]);
+  }, [istiods, query.errors, query.isLoading, lookup]);
 }

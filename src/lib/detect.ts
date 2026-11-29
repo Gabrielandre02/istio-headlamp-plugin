@@ -1,6 +1,7 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { useMemo } from 'react';
+import { ListState, listState } from './access';
 import {
   controlPlaneStatus,
   crdState,
@@ -105,6 +106,12 @@ export interface MeshStatus {
   gatewayUnknown: boolean;
   /** Gateway listing is still pending. */
   gatewayLoading: boolean;
+  /**
+   * How far the Gateway list can be trusted. Unlike `gatewayUnknown`, a
+   * missing Gateway API CRD is `complete` (there are none), and a list that
+   * answered for some scopes but not others is `partial`.
+   */
+  gatewayListState: ListState;
   /** Whether the control plane is still being checked. */
   controlPlaneLoading: boolean;
   /**
@@ -163,6 +170,7 @@ export function useMeshStatus(): MeshStatus {
   const lookup = managedLookup(revisionCrd, revisionQuery.items !== null, revisionQuery.errors);
   const gatewayQuery = GatewayClass.useList();
   const [gateways, gatewayError] = gatewayQuery;
+  const gatewayListState = listState(gatewayQuery);
 
   return useMemo(() => {
     const istiod = (deployments ?? []).filter(isIstiod);
@@ -202,6 +210,7 @@ export function useMeshStatus(): MeshStatus {
       waypoints,
       gatewayUnknown: Boolean(gatewayError),
       gatewayLoading: gatewayQuery.isLoading,
+      gatewayListState,
       ambientEnabled: Boolean(ztunnel),
       ztunnelUnknown:
         !daemonSetQuery.isLoading && dataPlaneResourceUnknown(daemonSetErrors, Boolean(ztunnel)),
@@ -225,6 +234,7 @@ export function useMeshStatus(): MeshStatus {
     gateways,
     gatewayError,
     gatewayQuery.isLoading,
+    gatewayListState,
   ]);
 }
 

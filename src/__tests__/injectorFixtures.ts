@@ -73,4 +73,4 @@ export const withoutDefaultTag: InjectorState = {
   injectors: namespaceInjectors([{ jsonData: installWebhooks }, { jsonData: unrelated }]),
 };
 /** Listing MutatingWebhookConfigurations was refused. */
-export const unreadable: InjectorState = { loading: false, injectors: [] };
+export const unreadable: InjectorState = { loading: false, injectors: [], unreadable: true };

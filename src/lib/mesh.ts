@@ -31,6 +31,11 @@ export interface MeshState {
    * confirm one selects the namespace.
    */
   injectorUnverified?: boolean;
+  /**
+   * The labels ask for injection and the injector webhooks were read, but none
+   * selects the namespace: the revision its label names is not installed.
+   */
+  injectorMissing?: boolean;
 }
 
 type Labels = Record<string, string> | undefined;
@@ -107,6 +112,7 @@ export function namespaceMeshState(
         mode: 'out-of-mesh',
         reason: `${reason}, but no sidecar injector webhook selects this namespace`,
         revision: rev,
+        injectorMissing: true,
       };
     case 'unverified':
       return {

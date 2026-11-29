@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   ControlPlaneInputs,
   controlPlaneNamespace,
+  controlPlaneNamespaceKnown,
   controlPlaneStatus,
   crdState,
   dataPlaneNamespaces,
@@ -34,6 +35,24 @@ describe('controlPlaneNamespace', () => {
 
   it('falls back to istio-system when no istiod is found', () => {
     expect(controlPlaneNamespace([])).toBe('istio-system');
+  });
+});
+
+describe('controlPlaneNamespaceKnown', () => {
+  it('knows the namespace istiod was found in, even if another scope failed', () => {
+    expect(controlPlaneNamespaceKnown(true, 'complete')).toBe(true);
+    expect(controlPlaneNamespaceKnown(true, 'partial')).toBe(true);
+  });
+
+  it('trusts the istio-system fallback only after a lookup that answered', () => {
+    expect(controlPlaneNamespaceKnown(false, 'complete')).toBe(true);
+  });
+
+  // A 500 hides an istiod outside istio-system as well as a 403 does.
+  it('does not trust the fallback after a failed or pending lookup', () => {
+    expect(controlPlaneNamespaceKnown(false, 'unreadable')).toBe(false);
+    expect(controlPlaneNamespaceKnown(false, 'partial')).toBe(false);
+    expect(controlPlaneNamespaceKnown(false, 'loading')).toBe(false);
   });
 });
 

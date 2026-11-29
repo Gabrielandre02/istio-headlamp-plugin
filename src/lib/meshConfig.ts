@@ -1,5 +1,6 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { useMemo } from 'react';
+import { listState } from './access';
 import { useControlPlaneNamespace } from './controlPlane';
 import {
   MeshDefaultConfig,
@@ -34,11 +35,26 @@ export interface MeshConfigResult {
   loading: boolean;
   /** Set when the ConfigMap could not be read, usually RBAC. */
   error: unknown;
+  /**
+   * The root namespace is known rather than guessed: the istiod lookup
+   * answered (a 500 is no better than a 403) and the control-plane
+   * namespace's ConfigMaps were listed. Otherwise
+   * `rootNamespace` is the control-plane namespace by default, and a mesh
+   * config elsewhere would go unseen.
+   */
+  rootVerified: boolean;
 }
 
 export function useMeshConfig(): MeshConfigResult {
-  const { namespace, loading: namespaceLoading } = useControlPlaneNamespace();
-  const [configMaps, error] = K8s.ResourceClasses.ConfigMap.useList({ namespace });
+  const {
+    namespace,
+    loading: namespaceLoading,
+    known: namespaceKnown,
+  } = useControlPlaneNamespace();
+  const configMapQuery = K8s.ResourceClasses.ConfigMap.useList({ namespace });
+  const [configMaps, error] = configMapQuery;
+  const configMapState = listState(configMapQuery);
+  const rootVerified = !namespaceLoading && namespaceKnown && configMapState === 'complete';
 
   return useMemo(() => {
     if (namespaceLoading || configMaps === null) {
@@ -47,6 +63,7 @@ export function useMeshConfig(): MeshConfigResult {
         namespace,
         loading: namespaceLoading || !error,
         error,
+        rootVerified,
       };
     }
 
@@ -61,12 +78,9 @@ export function useMeshConfig(): MeshConfigResult {
       sourceName: candidate?.metadata.name,
       loading: false,
       error,
+      rootVerified,
     };
-  }, [namespace, namespaceLoading, configMaps, error]);
+  }, [namespace, namespaceLoading, configMaps, error, rootVerified]);
 }
 
-/** True when an API error is a permission problem rather than a missing resource. */
-export function isForbidden(error: unknown): boolean {
-  const status = (error as { status?: number })?.status;
-  return status === 403;
-}
+export { isForbidden } from './access';
