@@ -1,7 +1,7 @@
 name: 🚀 Release
 
 # Without this the Actions list shows a row of identical "Release" runs.
-run-name: Release v${{ inputs.version }}
+run-name: Release v${{ inputs.version }} from ${{ inputs.source_branch }}
 
 on:
   workflow_dispatch:
@@ -10,13 +10,22 @@ on:
         description: 'Version to release, without the leading v (e.g. 0.2.0)'
         required: true
         type: string
+      source_branch:
+        description: 'Code to release: main or release/<version>'
+        required: true
+        default: main
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: official-release
+  cancel-in-progress: false
+
 # Versioning lives here rather than in a script on someone's laptop: you run
-# this workflow with a version, and it does the bump, the tag, the release and
-# the manifest update as one unit.
+# this workflow on main with a version and a source branch. It does the bump,
+# tag and release from that branch, and publishes the manifest on main.
 #
 # The manifest matters more than it looks. ArtifactHub hosts nothing: it reads
 # artifacthub/<version>/artifacthub-pkg.yml from the default branch, one
@@ -39,12 +48,37 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: main
           # The release push authenticates separately as eottabom-bot.
           persist-credentials: false
           # Full history with tags: the changelog is the commits since the
           # previous tag, and the duplicate-tag check needs the tags present.
           fetch-depth: 0
+
+      - name: Select release source
+        id: source
+        env:
+          VERSION: ${{ inputs.version }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+        run: |
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "'$VERSION' is not a semver version"
+            exit 1
+          fi
+          if [ "$SOURCE_BRANCH" != main ] && [ "$SOURCE_BRANCH" != "release/$VERSION" ]; then
+            echo "source_branch must be main or release/$VERSION"
+            exit 1
+          fi
+          git fetch origin "refs/heads/${SOURCE_BRANCH}:refs/remotes/origin/${SOURCE_BRANCH}" --tags
+          source_sha="$(git rev-parse "refs/remotes/origin/${SOURCE_BRANCH}^{commit}")"
+          latest_tag="$(git tag --list 'v*' --sort=-v:refname | head -n 1)"
+          if [ -n "$latest_tag" ] && ! git merge-base --is-ancestor "$latest_tag" "$source_sha"; then
+            echo "$SOURCE_BRANCH does not contain the latest release tag $latest_tag"
+            exit 1
+          fi
+          echo "branch=$SOURCE_BRANCH" >>"$GITHUB_OUTPUT"
+          echo "sha=$source_sha" >>"$GITHUB_OUTPUT"
+          git checkout --detach "$source_sha"
 
       - uses: actions/setup-node@v5
         with:
@@ -221,7 +255,7 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
 
-      - name: Commit, tag and push
+      - name: Commit and push the source branch
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
           BOT_SLUG: ${{ steps.bot.outputs.app-slug }}
@@ -235,8 +269,31 @@ jobs:
           # Nothing to commit when re-releasing an identical tree; the tag and
           # the release still need to happen.
           git diff --cached --quiet || git commit -m "release: v${VERSION} 🎉"
+          git push origin HEAD:"refs/heads/${{ steps.source.outputs.branch }}"
+
+      # Artifact Hub reads the default branch. A release branch must publish its
+      # generated manifest there without bringing the release branch's code along.
+      - name: Publish catalogue metadata on main
+        if: inputs.source_branch != 'main'
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          git fetch origin main
+          git worktree add --detach "$RUNNER_TEMP/catalogue" origin/main
+          mkdir -p "$RUNNER_TEMP/catalogue/artifacthub/$VERSION"
+          cp "$MANIFEST" "$RUNNER_TEMP/catalogue/$MANIFEST"
+          git -C "$RUNNER_TEMP/catalogue" add "$MANIFEST"
+          if ! git -C "$RUNNER_TEMP/catalogue" diff --cached --quiet; then
+            git -C "$RUNNER_TEMP/catalogue" commit -m "release: catalogue v${VERSION}"
+            git -C "$RUNNER_TEMP/catalogue" push origin HEAD:refs/heads/main
+          fi
+
+      - name: Tag the release commit
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
           git tag -a "v${VERSION}" -m "v${VERSION}"
-          git push origin HEAD:"${{ github.event.repository.default_branch }}" --follow-tags
+          git push origin "refs/tags/v${VERSION}"
 
       # The release is created last, so a failure above leaves no half-published
       # version for ArtifactHub to pick up.

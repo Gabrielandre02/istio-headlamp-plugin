@@ -35,6 +35,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          # Use the exact source of the published tarball, including its Dockerfile.
+          ref: v${{ inputs.version }}
 
       - name: Download the published plugin
         env:

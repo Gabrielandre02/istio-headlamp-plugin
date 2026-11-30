@@ -315,15 +315,24 @@ entries, list columns and the detail page are all derived from it.
 
 ## Releasing
 
-Only `eottabom` can execute the official release and image publication jobs, from
-`main` in this repository. Fork owners can run their own copies of the workflows,
+Only `eottabom` can execute the official release and image publication jobs. Run
+**Release** from `main` in this repository, choosing `main` or `release/<version>`
+as the source branch. Fork owners can run their own copies of the workflows,
 but their tokens cannot publish to this repository or its GHCR package. Keep
 repository write access limited to trusted maintainers: someone who can edit
 workflows on `main` can also change these checks.
 
-Run the **Release** workflow with the version without `v`. It verifies the plugin,
-publishes the release tarball, updates Artifact Hub metadata, and then calls
-**Publish GitHub Package** to publish the same artifact to GHCR for `linux/amd64`
+Run the **Release** workflow with the version without `v` and the source branch.
+For a selective release, create `release/<version>` from `main` before deferred
+changes land. If those changes are already on `main`, start from the last
+released tag and cherry-pick only the fixes to ship. If `main` still contains
+only the changes to ship, select `main` directly. The workflow requires the
+source branch to contain the latest release tag. It verifies that branch's code,
+commits the version and tags that commit on the source branch, publishes the
+release tarball, and updates Artifact Hub metadata on `main` without merging
+other branch changes. After releasing from a release branch, merge that branch
+back into `main` before the next release so the new tag is in `main`'s history.
+The workflow then calls **Publish GitHub Package** to publish the same artifact to GHCR for `linux/amd64`
 and `linux/arm64`. Container tags use the exact version (for example, `1.2.3`), and
 the newest stable release is also tagged `latest`.
 
