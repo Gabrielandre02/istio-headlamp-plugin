@@ -233,7 +233,7 @@ export function MeshOverview() {
 
       <SectionBox title="Installed Istio APIs">
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-          Sidebar entries are shown only for CRDs present in this cluster.
+          The sidebar lists every kind; a kind whose CRD is missing says so on its list page.
         </Typography>
         <SpecTable
           items={[...crds.values()].sort((a, b) => a.key.localeCompare(b.key))}

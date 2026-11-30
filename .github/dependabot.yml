@@ -1,0 +1,28 @@
+# Version updates, grouped so the build toolchain that @kinvolk/headlamp-plugin
+# pulls in arrives as one pull request a week rather than one per package.
+# Security updates follow the repository's Dependabot settings.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+    groups:
+      # Bundled into the plugin, so these reach users.
+      runtime:
+        dependency-type: production
+      # Build, test and Storybook tooling; never shipped.
+      tooling:
+        dependency-type: development
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ['*']
