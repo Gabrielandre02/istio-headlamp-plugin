@@ -153,6 +153,7 @@ The plugin needs read access to:
 - **Optional:** Deployments across namespaces, to find the istiod control-plane namespace (such as `aks-istio-system` on the AKS add-on; falls back to `istio-system`)
 - **Optional:** ConfigMaps in that namespace, to find a custom mesh root namespace (falls back to the control-plane namespace)
 - **Optional:** ControlPlaneRevisions (`mesh.cloud.google.com`) in `istio-system`, to recognise a GKE managed control plane (if that read is denied and no istiod is found, the overview says it cannot determine the control plane)
+- **Optional:** `get` on `services/proxy` in the namespace of the Prometheus-compatible service set for the Traffic Map. Without it the map says it is not allowed to read Prometheus.
 
 Views that cannot read something say so rather than guessing.
 
@@ -235,6 +236,29 @@ The **Istio** section on the `reviews` Service links its routing resources,
 authorization policies and waypoint:
 
 ![Istio section on the reviews Service: routing resources, policies and waypoint](docs/images/service-context.png)
+
+### Traffic Map
+
+**Istio → Traffic Map** draws the traffic between workloads, with or without mTLS,
+from Istio's standard metrics: those of the selected namespaces, or of the whole
+cluster when none is selected. It works for ambient and sidecar workloads.
+
+It reads a Prometheus-compatible service (Prometheus, Thanos Query,
+VictoriaMetrics) that scrapes Istio, through the API server's service proxy. Set
+its address for each cluster in the plugin settings as
+`namespace/service:port/path`, for example `istio-system/prometheus:9090`. A
+refresh costs one query, aggregated in Prometheus; nothing refreshes by itself.
+
+The map opens on the traffic between namespaces. Selecting namespaces, or
+double-clicking one, shows their workloads and the workloads they talk to.
+
+Group By, Fold and Hide keep busy clusters readable: workloads can be grouped by
+namespace or by app, a node reaching more than 10 peers has them folded into one
+node (on by default), and flows under 1% of the traffic at both ends can be
+hidden (off by default). The map says how many flows these keep from being drawn.
+
+Behind a waypoint, the map draws client -> waypoint -> service: waypoints' own
+reports are not read.
 
 ## Compatibility
 
