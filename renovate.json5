@@ -1,0 +1,27 @@
+// Renovate lists every available update on the Dependency Dashboard issue and
+// opens a pull request only after someone ticks that update's checkbox there.
+// Vulnerability fixes skip the approval and open straight away.
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: ['config:recommended'],
+  dependencyDashboardApproval: true,
+  semanticCommits: 'enabled',
+  semanticCommitType: 'chore',
+  packageRules: [
+    // Bundled into the plugin, so these reach users.
+    {
+      matchDepTypes: ['dependencies'],
+      groupName: 'runtime',
+    },
+    // Build, test and Storybook tooling; never shipped.
+    {
+      matchDepTypes: ['devDependencies'],
+      groupName: 'tooling',
+    },
+    {
+      matchManagers: ['github-actions'],
+      groupName: 'actions',
+      semanticCommitType: 'ci',
+    },
+  ],
+}
