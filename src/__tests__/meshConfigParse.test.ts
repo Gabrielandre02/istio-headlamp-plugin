@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { meshRootNamespace, parseMeshConfig, pickMeshConfigMap } from '../lib/meshConfigParse';
+import {
+  meshRootNamespace,
+  meshRootsAgree,
+  parseMeshConfig,
+  pickMeshConfigMap,
+} from '../lib/meshConfigParse';
 
 const cm = (name: string, mesh?: string) => ({
   metadata: { name },
@@ -54,5 +59,66 @@ describe('meshRootNamespace', () => {
   it('falls back to the control-plane namespace, as Istio does', () => {
     expect(meshRootNamespace(undefined, 'aks-istio-system')).toBe('aks-istio-system');
     expect(meshRootNamespace({ rootNamespace: 'mesh-root' }, 'aks-istio-system')).toBe('mesh-root');
+  });
+});
+
+// A stale `istio` map beside a revision's own can name a different root, and
+// pickMeshConfigMap would trust the stale one.
+describe('meshRootsAgree', () => {
+  it('agrees when one mesh config names the root', () => {
+    expect(meshRootsAgree([cm('istio', 'rootNamespace: mesh-root')], 'istio-system')).toBe(true);
+  });
+
+  it('agrees when the revisions name the same root, set or defaulted', () => {
+    expect(
+      meshRootsAgree(
+        [cm('istio', 'trustDomain: a'), cm('istio-canary', 'rootNamespace: istio-system')],
+        'istio-system'
+      )
+    ).toBe(true);
+  });
+
+  it('does not agree when a revision names another root', () => {
+    expect(
+      meshRootsAgree(
+        [cm('istio', 'trustDomain: a'), cm('istio-canary', 'rootNamespace: mesh-root')],
+        'istio-system'
+      )
+    ).toBe(false);
+  });
+
+  it('does not agree when a mesh config cannot be parsed', () => {
+    expect(meshRootsAgree([cm('istio', 'rootNamespace: [')], 'istio-system')).toBe(false);
+  });
+
+  // istiod runs on its defaults without one, so the fallback is the root.
+  it('agrees when there is no mesh config at all', () => {
+    expect(meshRootsAgree([cm('istio-ca-root-cert')], 'istio-system')).toBe(true);
+  });
+
+  // The page shows the picked map's root. An `istio` map with no mesh config
+  // gives the fallback, which a revision naming another root contradicts.
+  it('disagrees when the picked map has no mesh config and a revision names a root', () => {
+    expect(
+      meshRootsAgree([cm('istio'), cm('istio-canary', 'rootNamespace: mesh-root')], 'istio-system')
+    ).toBe(false);
+  });
+
+  it('agrees when the picked map has no mesh config and a revision names the fallback', () => {
+    expect(
+      meshRootsAgree(
+        [cm('istio'), cm('istio-canary', 'rootNamespace: istio-system')],
+        'istio-system'
+      )
+    ).toBe(true);
+  });
+
+  it('ignores ConfigMaps that are not mesh configs', () => {
+    expect(
+      meshRootsAgree(
+        [cm('istio', 'rootNamespace: mesh-root'), cm('other', 'rootNamespace: elsewhere')],
+        'istio-system'
+      )
+    ).toBe(true);
   });
 });

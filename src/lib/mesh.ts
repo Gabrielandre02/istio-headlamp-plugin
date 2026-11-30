@@ -1,6 +1,7 @@
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { injectionCheck, InjectorState } from './injectionParse';
 import {
+  AMBIENT_REDIRECTION,
   APP_NAME,
   DATAPLANE_MODE,
   GATEWAY_CLASS_NAME,
@@ -36,6 +37,11 @@ export interface MeshState {
    * selects the namespace: the revision its label names is not installed.
    */
   injectorMissing?: boolean;
+  /**
+   * The namespace also carries `dataplane-mode=ambient`, ignored for new pods
+   * because they get a sidecar. Pods without one are still in ambient.
+   */
+  ambientIgnored?: boolean;
 }
 
 type Labels = Record<string, string> | undefined;
@@ -52,9 +58,13 @@ function annotationsOf(obj: KubeObject | undefined | null): Labels {
  * Mesh state of a namespace, from its labels and, when given, the sidecar
  * injector webhooks that would have to select it.
  *
- * Ambient and sidecar labels can both be present; Istio gives ambient
- * precedence only when the workload has no injected sidecar, so at the
- * namespace level we report the ambiguity rather than guessing.
+ * Both data plane labels can be present. Sidecar injection does not look at
+ * the ambient label, and istio-cni leaves any pod with a sidecar out of
+ * ambient, so new pods get a sidecar: while injection applies, the namespace
+ * reads as sidecar and the reason says the ambient label is ignored. Pods
+ * without a sidecar are still captured by ztunnel; `podMeshState` says so.
+ * `dataplane-mode=none` likewise only keeps pods out of ambient: with an
+ * injection label as well, new pods still get a sidecar.
  */
 export function namespaceMeshState(
   ns: KubeObject | undefined | null,
@@ -72,19 +82,19 @@ export function namespaceMeshState(
   const injection = labels[SIDECAR_INJECTION];
   const rev = labels[REVISION];
 
-  if (dataplane === 'ambient') {
-    return {
-      mode: 'ambient',
-      reason: `namespace labelled ${DATAPLANE_MODE}=ambient`,
-      revision: rev,
-    };
-  }
-  if (dataplane === 'none') {
-    return { mode: 'out-of-mesh', reason: `namespace labelled ${DATAPLANE_MODE}=none` };
-  }
+  // What the data plane label alone makes of the namespace, when injection
+  // does not apply.
+  const ambient: MeshState | undefined =
+    dataplane === 'ambient'
+      ? { mode: 'ambient', reason: `namespace labelled ${DATAPLANE_MODE}=ambient`, revision: rev }
+      : dataplane === 'none'
+      ? { mode: 'out-of-mesh', reason: `namespace labelled ${DATAPLANE_MODE}=none` }
+      : undefined;
+
   // The revision webhooks require istio-injection to be absent, so any other
   // value, an empty one included, keeps istio.io/rev from selecting anything.
   if (injection !== undefined && injection !== 'enabled') {
+    if (ambient) return ambient;
     const shown = `${SIDECAR_INJECTION}=${injection === '' ? '""' : injection}`;
     return {
       mode: 'out-of-mesh',
@@ -96,18 +106,25 @@ export function namespaceMeshState(
   // `default` is a revision tag like any other, not "no revision": the
   // unrevisioned webhook and a `default` tag both select istio.io/rev=default.
   if (injection !== 'enabled' && !rev) {
-    return { mode: 'out-of-mesh', reason: 'no Istio namespace labels' };
+    return ambient ?? { mode: 'out-of-mesh', reason: 'no Istio namespace labels' };
   }
 
   const reason =
-    injection === 'enabled'
+    (injection === 'enabled'
       ? `namespace labelled ${SIDECAR_INJECTION}=enabled`
-      : `namespace labelled ${REVISION}=${rev}`;
+      : `namespace labelled ${REVISION}=${rev}`) +
+    (dataplane === 'ambient'
+      ? `; ${DATAPLANE_MODE}=ambient is ignored while sidecar injection applies`
+      : dataplane === 'none'
+      ? `; ${DATAPLANE_MODE}=none only keeps pods out of ambient`
+      : '');
   // The labels only ask for injection; a webhook has to select the namespace.
   // A revision-only install with no `default` tag selects istio.io/rev=default
   // with nothing, and a revision that was removed selects nothing either.
   switch (injectionCheck(labels, ns.cluster, injectors)) {
     case 'not-selected':
+      // With nothing to inject, the data plane label is the one that applies.
+      if (ambient) return ambient;
       return {
         mode: 'out-of-mesh',
         reason: `${reason}, but no sidecar injector webhook selects this namespace`,
@@ -120,10 +137,24 @@ export function namespaceMeshState(
         reason: `${reason} (sidecar injector not verified)`,
         revision: rev,
         injectorUnverified: true,
+        ...(dataplane === 'ambient' ? { ambientIgnored: true } : {}),
       };
     default:
-      return { mode: 'sidecar', reason, revision: rev };
+      return {
+        mode: 'sidecar',
+        reason,
+        revision: rev,
+        ...(dataplane === 'ambient' ? { ambientIgnored: true } : {}),
+      };
   }
+}
+
+/** The pod opts out of sidecar injection, by annotation or by label. */
+function injectionOptedOut(labels: Labels, annotations: Labels): boolean {
+  return (
+    annotations?.[SIDECAR_INJECT_ANNOTATION] === 'false' ||
+    labels?.[SIDECAR_INJECT_ANNOTATION] === 'false'
+  );
 }
 
 /**
@@ -169,6 +200,14 @@ export function podMeshState(
   if (podDataplane === 'none') {
     return { mode: 'out-of-mesh', reason: `pod labelled ${DATAPLANE_MODE}=none (opted out)` };
   }
+  // Neither data plane reaches these: istio-cni cannot redirect a network
+  // namespace the pod does not own, and the injector skips them too.
+  if ((pod.jsonData as any)?.spec?.hostNetwork) {
+    return {
+      mode: 'out-of-mesh',
+      reason: 'host-network pods are never captured by ztunnel, and the injector skips them',
+    };
+  }
   if (podDataplane === 'ambient') {
     return { mode: 'ambient', reason: `pod labelled ${DATAPLANE_MODE}=ambient` };
   }
@@ -182,19 +221,33 @@ export function podMeshState(
   if (nsState.mode === 'ambient') {
     return { mode: 'ambient', reason: nsState.reason };
   }
+  // Both labels: istio-cni only leaves out pods that have a sidecar, so one
+  // without is eligible for ambient, even though new pods in the namespace get
+  // a sidecar. The labels say the same with no ztunnel installed, so the pod
+  // counts as ambient only once Istio has marked it enrolled.
+  if (nsState.ambientIgnored) {
+    const restart = injectionOptedOut(labels, annotations)
+      ? `it opts out of injection (${SIDECAR_INJECT_ANNOTATION}=false)`
+      : nsState.injectorUnverified
+      ? 'a restart injects a sidecar, which takes precedence, only if a sidecar injector selects the namespace (not verified)'
+      : 'a restart would inject a sidecar, which takes precedence';
+    const start = `namespace labelled ${DATAPLANE_MODE}=ambient and this pod has no sidecar`;
+    return annotations[AMBIENT_REDIRECTION] === 'enabled'
+      ? {
+          mode: 'ambient',
+          reason: `${start}; Istio enrolled it in ambient (${AMBIENT_REDIRECTION}), so ztunnel captures it; ${restart}`,
+        }
+      : {
+          mode: 'out-of-mesh',
+          reason: `${start}, but Istio has not marked it enrolled in ambient (${AMBIENT_REDIRECTION}), so ztunnel does not capture it (is ztunnel running?); ${restart}`,
+        };
+  }
   if (nsState.mode === 'sidecar') {
-    if (
-      annotations[SIDECAR_INJECT_ANNOTATION] === 'false' ||
-      labels[SIDECAR_INJECT_ANNOTATION] === 'false'
-    ) {
+    if (injectionOptedOut(labels, annotations)) {
       return {
         mode: 'out-of-mesh',
         reason: `injection disabled on the pod (${SIDECAR_INJECT_ANNOTATION}=false)`,
       };
-    }
-    // Restarting would not help: the injector never touches these.
-    if ((pod.jsonData as any)?.spec?.hostNetwork) {
-      return { mode: 'out-of-mesh', reason: 'the injector skips host-network pods' };
     }
     // Namespace says inject, but this pod has no proxy -- it predates the
     // label or was never restarted. Worth flagging rather than claiming mesh.

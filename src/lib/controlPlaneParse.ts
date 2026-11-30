@@ -65,12 +65,15 @@ export function forbiddenDataPlaneNamespaces(
   ];
 }
 
-/** A missing DaemonSet is unknown if listing failed in any namespace. */
+/**
+ * A missing DaemonSet is unknown if listing failed in any namespace. Only a
+ * 404 is an answer; a 500 or a dropped request says no more than a 403.
+ */
 export function dataPlaneResourceUnknown(
   errors: ({ status?: number } | null | undefined)[] | null | undefined,
   resourceFound: boolean
 ): boolean {
-  return !resourceFound && (errors ?? []).some(error => error?.status === 403);
+  return !resourceFound && (errors ?? []).some(error => Boolean(error) && error?.status !== 404);
 }
 
 /** A Google-managed control plane, from a Cloud Service Mesh `ControlPlaneRevision`. */

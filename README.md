@@ -17,8 +17,9 @@ Istio releases newer than this plugin.
 **2. Ambient mode is first-class.**
 Waypoints, ztunnel, `istio-cni`, namespace enrolment and the L4/L7 split are surfaced
 directly, including the two ways an L7 `AuthorizationPolicy` misses its mark: reaching ztunnel
-instead of a waypoint, where it fails closed and denies, or binding to nothing at all and
-leaving the traffic it was meant to filter unchecked.
+instead of a waypoint, where an ALLOW rule denies the traffic it was meant to allow and a DENY
+rule can block nothing, or binding to nothing at all and leaving the traffic it was meant to
+filter unchecked.
 
 ![Demo](docs/images/demo.gif)
 
@@ -151,7 +152,8 @@ The plugin needs read access to:
 - **Gateway API:** Gateway objects
 - **Kubernetes resources:** Namespaces, Services, Pods, Deployments and DaemonSets (ztunnel and istio-cni are looked up in the control-plane namespace, `istio-system` and `kube-system`)
 - **Optional:** Deployments across namespaces, to find the istiod control-plane namespace (such as `aks-istio-system` on the AKS add-on; falls back to `istio-system`)
-- **Optional:** ConfigMaps in that namespace, to find a custom mesh root namespace (falls back to the control-plane namespace)
+- **Optional:** ConfigMaps in that namespace, to find a custom mesh root namespace (falls back to the control-plane namespace). Without them, or when the per-revision mesh configs there name different roots, the root is unconfirmed: an ambient `AuthorizationPolicy` that may be mesh-wide is shown as "cannot determine" rather than judged for one namespace
+- **Optional:** MutatingWebhookConfigurations (cluster-scoped), to confirm that a sidecar injector selects a namespace. Without them, namespace labels alone decide sidecar mode, and the page says "sidecars, not verified"
 - **Optional:** ControlPlaneRevisions (`mesh.cloud.google.com`) in `istio-system`, to recognise a GKE managed control plane (if that read is denied and no istiod is found, the overview says it cannot determine the control plane)
 - **Optional:** `get` on `services/proxy` in the namespace of the Prometheus-compatible service set for the Traffic Map. Without it the map says it is not allowed to read Prometheus.
 
@@ -200,9 +202,14 @@ Every page ends with a **Full spec** section, so nothing in the resource is ever
   both are easy to get wrong by hand:
 
   - only a `targetRef` attaches a policy to a waypoint. A `selector`, or neither, leaves the
-    policy with ztunnel however the namespace is labelled.
-  - ztunnel cannot evaluate L7, and does not skip what it cannot evaluate: a policy that
-    reaches it **fails closed and denies**.
+    policy with whatever carries the workloads' traffic: their sidecars, which handle L7, or
+    ztunnel in an ambient namespace.
+  - ztunnel cannot evaluate L7, and what it does instead depends on the action. An ALLOW rule
+    with HTTP attributes never matches, so the traffic it would allow is **denied** unless
+    another rule or ALLOW policy allows it. A DENY rule loses its HTTP attributes, so it
+    **blocks nothing**, or **more than written** when a port is left; rules are OR'd, so another
+    rule may already cover the difference, and the page says so. `AUDIT` and `CUSTOM` policies
+    never reach ztunnel at all.
   - a `targetRef` naming a Service with no waypoint behind it lands on nothing, and is not
     passed to ztunnel either, so the policy is simply **not enforced** for that Service.
 

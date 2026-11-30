@@ -1,6 +1,12 @@
 /** Istio label and annotation keys used across the plugin. */
 
 export const DATAPLANE_MODE = 'istio.io/dataplane-mode';
+/**
+ * Set by Istio on a pod it enrolled in ambient mode: the actual state, where
+ * the dataplane-mode label is only the intent.
+ * @see https://istio.io/latest/docs/reference/config/annotations/
+ */
+export const AMBIENT_REDIRECTION = 'ambient.istio.io/redirection';
 export const SIDECAR_INJECTION = 'istio-injection';
 export const REVISION = 'istio.io/rev';
 /** Set as either a label or an annotation; `podMeshState` checks both. */

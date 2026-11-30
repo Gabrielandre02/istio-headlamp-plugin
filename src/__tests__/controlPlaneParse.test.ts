@@ -108,8 +108,14 @@ describe('dataPlaneResourceUnknown', () => {
     expect(dataPlaneResourceUnknown(undefined, false)).toBe(false);
   });
 
-  it('only treats a permission error as unknown', () => {
+  it('reads a 404 as an answer, not as unknown', () => {
     expect(dataPlaneResourceUnknown([notFound], false)).toBe(false);
+  });
+
+  // A server error answers nothing about ztunnel, no more than a 403 does.
+  it('is unknown when listing failed with a server error or no status', () => {
+    expect(dataPlaneResourceUnknown([{ status: 500 }], false)).toBe(true);
+    expect(dataPlaneResourceUnknown([{}], false)).toBe(true);
   });
 
   it('is unknown when one namespace of several was forbidden', () => {

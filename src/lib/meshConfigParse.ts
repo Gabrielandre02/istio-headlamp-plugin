@@ -57,3 +57,32 @@ export function meshRootNamespace(
   const root = meshConfig?.rootNamespace;
   return typeof root === 'string' && root ? root : fallback;
 }
+
+/**
+ * Whether the mesh root can be read from these ConfigMaps without guessing.
+ * A revisioned install keeps a mesh config per revision, and a stale one can
+ * outlive its control plane, so {@link pickMeshConfigMap} may not pick the one
+ * the running istiod reads. When the candidates name different roots, or one
+ * of them cannot be parsed, which root applies is not known.
+ *
+ * The root shown comes from the picked ConfigMap, which can be an `istio`
+ * one with no mesh config (so the fallback root), and it is compared too.
+ */
+export function meshRootsAgree<T extends { metadata: { name: string }; jsonData?: any }>(
+  configMaps: T[],
+  fallback: string
+): boolean {
+  const roots = new Set<string>();
+  for (const cm of configMaps) {
+    const raw = cm.jsonData?.data?.mesh;
+    if (!raw || !(cm.metadata.name === 'istio' || /^istio-[0-9a-z-]+$/.test(cm.metadata.name))) {
+      continue;
+    }
+    const parsed = parseMeshConfig(raw);
+    if (!parsed) return false;
+    roots.add(meshRootNamespace(parsed, fallback));
+  }
+  const picked = pickMeshConfigMap(configMaps);
+  roots.add(meshRootNamespace(parseMeshConfig(picked?.jsonData?.data?.mesh), fallback));
+  return roots.size <= 1;
+}

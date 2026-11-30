@@ -4,6 +4,7 @@ import { Box, Chip, IconButton, InputAdornment, TextField, Typography } from '@m
 import { ReactNode, useState } from 'react';
 import { ruleMatches } from '../../lib/analyze';
 import { useL7Coverage } from '../../lib/l7coverage';
+import { ambientPodsNote, enforcementLabel, sidecarSummary } from '../../lib/l7label';
 import { WAYPOINT_FOR } from '../../lib/labels';
 import { peerAuthenticationScope } from '../../lib/peerAuthScope';
 import {
@@ -44,57 +45,8 @@ export function authorizationPolicySections(ap: AuthorizationPolicy): ReactNode[
 
 /** Shows where the policy is enforced, or why its attachment cannot be confirmed. */
 function EnforcementChip({ policy }: { policy: AuthorizationPolicy }) {
-  const coverage = useL7Coverage(policy);
-  switch (coverage.state) {
-    case 'l4':
-      return <Chip size="small" label="L4 — no L7 attributes" variant="outlined" />;
-    case 'sidecar':
-      return (
-        <Chip
-          size="small"
-          color="info"
-          label={`${coverage.requirements.length ? 'L7' : 'L4'} — enforced by sidecars`}
-          variant="outlined"
-        />
-      );
-    case 'covered':
-      return (
-        <Chip
-          size="small"
-          color="success"
-          label={`${coverage.requirements.length ? 'L7' : 'L4'} — attached to ${coverage.through}`}
-          variant="outlined"
-        />
-      );
-    case 'dangling':
-      return (
-        <Chip
-          size="small"
-          color="error"
-          label={`${coverage.requirements.length ? 'L7' : 'L4'} — target not found`}
-          variant="outlined"
-        />
-      );
-    case 'ztunnel-denies':
-      return <Chip size="small" color="error" label="L7 — ztunnel will deny" variant="outlined" />;
-    case 'unenforced':
-      return (
-        <Chip
-          size="small"
-          color="warning"
-          label={`${coverage.requirements.length ? 'L7' : 'L4'} — not enforced`}
-          variant="outlined"
-        />
-      );
-    case 'unknown':
-      return (
-        <Chip
-          size="small"
-          label={`${coverage.requirements.length ? 'L7' : 'L4'} — cannot determine`}
-          variant="outlined"
-        />
-      );
-  }
+  const { label, color } = enforcementLabel(useL7Coverage(policy));
+  return <Chip size="small" color={color} label={label} variant="outlined" />;
 }
 
 function L7Check({ policy }: { policy: AuthorizationPolicy }) {
@@ -102,14 +54,55 @@ function L7Check({ policy }: { policy: AuthorizationPolicy }) {
 
   if (coverage.state === 'l4') return null;
 
-  if (coverage.state === 'sidecar') {
-    if (coverage.requirements.length === 0) return null;
+  if (coverage.state === 'dry-run') {
     return (
-      <ConfigWarning severity="info" title="This policy uses L7 attributes">
+      <ConfigWarning severity="info" title="This policy has the dry-run annotation">
         <Typography variant="body2">
-          Enforced by the sidecar proxies of the selected workloads. Fields requiring L7:{' '}
-          <Mono>{coverage.requirements.join(', ')}</Mono>
+          <Mono>istio.io/dry-run</Mono> is set. Sidecars and waypoints only log what this policy
+          would decide. In ambient mode it depends on the Istio version and settings: by default
+          istiod does not hand dry-run policies to ztunnel, and with that feature on, ztunnel before
+          1.29 may enforce them. Check those before relying on this policy either way.
         </Typography>
+      </ConfigWarning>
+    );
+  }
+
+  if (coverage.state === 'sidecar') {
+    // An L4 ALLOW or DENY never gets here; with no L7 attribute this is an
+    // AUDIT or CUSTOM policy, which still needs saying when pods may differ.
+    if (
+      coverage.requirements.length === 0 &&
+      !coverage.ambientPods &&
+      !coverage.injectorUnverified
+    ) {
+      return null;
+    }
+    return (
+      <ConfigWarning
+        severity={coverage.ambientPods || coverage.injectorUnverified ? 'warning' : 'info'}
+        title={
+          coverage.requirements.length ? 'This policy uses L7 attributes' : 'Sidecar enforcement'
+        }
+      >
+        <Typography variant="body2">
+          {sidecarSummary(coverage)}
+          {coverage.requirements.length > 0 && (
+            <>
+              {' '}
+              Fields requiring L7: <Mono>{coverage.requirements.join(', ')}</Mono>
+            </>
+          )}
+        </Typography>
+        {coverage.ambientPods && (
+          <Typography variant="body2" sx={{ mt: 1 }}>
+            {ambientPodsNote(coverage.action, coverage.ambientUnconfirmed)}
+          </Typography>
+        )}
+        {coverage.scope !== 'mesh' && (
+          <Typography variant="body2" sx={{ mt: 1 }}>
+            {namespaceBasis}
+          </Typography>
+        )}
       </ConfigWarning>
     );
   }
@@ -194,32 +187,168 @@ function L7Check({ policy }: { policy: AuthorizationPolicy }) {
     );
   }
 
-  // ztunnel does not skip L7 conditions it cannot evaluate, it fails closed.
-  // Saying "silently ignored" here pointed the reader at the opposite risk:
-  // the traffic is being dropped, not let through unchecked.
-  return (
-    <ConfigWarning severity="error" title="ztunnel will deny traffic matched by this policy">
-      <Typography variant="body2" sx={{ mb: 1 }}>
-        In ambient mode ztunnel enforces L4 only, and a policy it cannot fully evaluate fails
-        closed. Here {coverage.reason}, so ztunnel is the enforcement point and these conditions
-        turn the policy into a deny:
-      </Typography>
-      <Box component="ul" sx={{ m: 0, pl: 2.5 }}>
-        {coverage.requirements.map(r => (
-          <li key={r}>
-            <Mono>{r}</Mono>
-          </li>
-        ))}
-      </Box>
+  const meshNote =
+    coverage.scope === 'mesh'
+      ? ' This is a mesh-wide policy: this applies to workloads in ambient mode, while sidecar workloads enforce it themselves.'
+      : '';
+  const requirementList = (
+    <Box component="ul" sx={{ m: 0, pl: 2.5 }}>
+      {coverage.requirements.map(r => (
+        <li key={r}>
+          <Mono>{r}</Mono>
+        </li>
+      ))}
+    </Box>
+  );
+  const fix = (
+    <Typography variant="body2" sx={{ mt: 1 }}>
+      Attach the policy to a waypoint with <Mono>targetRefs</Mono>, pointing at the waypoint Gateway
+      or at a Service enrolled with one. A <Mono>selector</Mono> cannot do this: only a targetRef
+      puts a policy on a waypoint. Otherwise restrict the policy to L4 attributes (ports,
+      principals, namespaces, IP blocks).
+    </Typography>
+  );
+  const rules = (indexes: number[]) => indexes.map(i => `rules[${i}]`).join(', ');
+  const verb = (indexes: number[], one: string, many: string) =>
+    indexes.length === 1 ? one : many;
+  const because = (
+    <>
+      In ambient mode ztunnel enforces L4 only, and it enforces this policy because{' '}
+      {coverage.reason}.
+    </>
+  );
+  // Mesh-wide policies are already qualified by meshNote.
+  const basis =
+    coverage.scope === 'mesh' ? null : (
       <Typography variant="body2" sx={{ mt: 1 }}>
-        Attach the policy to a waypoint with <Mono>targetRefs</Mono>, pointing at the waypoint
-        Gateway or at a Service enrolled with one. A <Mono>selector</Mono> cannot do this: only a
-        targetRef puts a policy on a waypoint. Otherwise restrict the policy to L4 attributes
-        (ports, principals, namespaces, IP blocks).
+        {namespaceBasis}
       </Typography>
+    );
+
+  // AUDIT and CUSTOM never reach ztunnel: istiod rejects them for it.
+  if (coverage.state === 'ztunnel-unsupported') {
+    return (
+      <ConfigWarning
+        severity="error"
+        title={`ztunnel does not enforce ${coverage.action} policies`}
+      >
+        <Typography variant="body2">
+          ztunnel would be the one to enforce this policy, because {coverage.reason}. But istiod
+          does not hand <Mono>{coverage.action}</Mono> policies to ztunnel, so nothing enforces it
+          for workloads in ambient mode.{meshNote} Attach it to a waypoint with{' '}
+          <Mono>targetRefs</Mono> instead.
+        </Typography>
+        {basis}
+      </ConfigWarning>
+    );
+  }
+
+  // A DENY rule loses its L7 attributes at ztunnel rather than failing
+  // closed: with nothing left it blocks nothing, and what is left of it can
+  // block more than written. Rules are OR'd, so what one rule loses or gains
+  // may already be covered by another; only `none` and `all` say what the
+  // traffic gets.
+  if (coverage.state === 'ztunnel-deny-gaps') {
+    const title = {
+      none: 'ztunnel enforces none of this DENY policy',
+      all: 'This DENY policy blocks all traffic, at ztunnel too',
+      broader: 'ztunnel may block more than this DENY policy says',
+      mixed: 'ztunnel may let parts of this DENY policy through and block more elsewhere',
+      partial: 'ztunnel may let parts of this DENY policy through',
+    }[coverage.effect];
+    if (coverage.effect === 'all') {
+      return (
+        <ConfigWarning severity="info" title={title}>
+          <Typography variant="body2">
+            {because} <Mono>{rules(coverage.matchAll ?? [])}</Mono>{' '}
+            {verb(coverage.matchAll ?? [], 'has', 'have')} no <Mono>to</Mono>, <Mono>from</Mono> or{' '}
+            <Mono>when</Mono>, so it matches every request, as written and at ztunnel alike. The L7
+            attributes ztunnel drops from the other rules change nothing: the policy blocks all
+            traffic to the selected workloads either way.{meshNote}
+          </Typography>
+          {basis}
+        </ConfigWarning>
+      );
+    }
+    return (
+      <ConfigWarning severity="error" title={title}>
+        <Typography variant="body2" sx={{ mb: 1 }}>
+          {because} From a DENY policy it drops these L7 attributes:
+        </Typography>
+        {requirementList}
+        <Typography variant="body2" sx={{ mt: 1 }}>
+          {coverage.effect === 'none' &&
+            'No rule keeps anything ztunnel can match, so this policy blocks no traffic.'}
+          {coverage.effect !== 'none' &&
+            'Rules, and the entries within a rule, are combined with OR, so what one of them loses or gains may already be covered by another. What changes, rule by rule: '}
+          {coverage.broader.length > 0 &&
+            `${rules(coverage.broader)} ${verb(
+              coverage.broader,
+              'still matches',
+              'still match'
+            )} on ${verb(coverage.broader, 'its', 'their')} L4 part alone, so ${verb(
+              coverage.broader,
+              'it blocks',
+              'they block'
+            )} that traffic whatever the L7 conditions say. `}
+          {coverage.dropped.length > 0 &&
+            `${rules(coverage.dropped)} ${verb(
+              coverage.dropped,
+              'loses its entries',
+              'lose their entries'
+            )} that have only L7 attributes. Those entries block nothing now; what only they matched is still blocked where another entry, cut down to its L4 part, covers it. `}
+          {coverage.effect !== 'none' &&
+            coverage.skipped.length > 0 &&
+            `${rules(coverage.skipped)} ${verb(
+              coverage.skipped,
+              'keeps',
+              'keep'
+            )} no L4 part and ${verb(coverage.skipped, 'blocks', 'block')} nothing.`}
+          {meshNote}
+        </Typography>
+        {basis}
+        {fix}
+      </ConfigWarning>
+    );
+  }
+
+  // An ALLOW rule with L7 attributes never matches at ztunnel. The policy
+  // fails closed, but only as far as it goes: another ALLOW policy on the same
+  // workloads may still allow the traffic.
+  return (
+    <ConfigWarning
+      severity="error"
+      title={
+        coverage.allRules
+          ? 'No rule of this ALLOW policy can match at ztunnel'
+          : 'ztunnel drops the L7 rules of this ALLOW policy'
+      }
+    >
+      <Typography variant="body2" sx={{ mb: 1 }}>
+        {because} In an ALLOW policy a rule with any of the attributes listed below never matches
+        there
+        {coverage.allRules
+          ? ". No rule here can still match at ztunnel, so this policy allows nothing there. Once an ALLOW policy applies to a workload, traffic no ALLOW rule matches is denied, so the selected workloads' traffic is denied unless another ALLOW policy for them allows it."
+          : ', so the traffic only those rules would allow is denied unless another ALLOW policy allows it; the other rules still apply.'}
+      </Typography>
+      {requirementList}
+      {meshNote && (
+        <Typography variant="body2" sx={{ mt: 1 }}>
+          {meshNote.trim()}
+        </Typography>
+      )}
+      {basis}
+      {fix}
     </ConfigWarning>
   );
 }
+
+/**
+ * The verdict reads the namespace's labels, but each pod can pick its own data
+ * plane: opt out of injection, or join or leave ambient with its own label.
+ */
+const namespaceBasis =
+  'This is judged from the namespace labels. A pod that opts out of sidecar injection, or joins or leaves ambient mode with its own istio.io/dataplane-mode label, is enforced differently.';
 
 function RulesSection({ rules, action }: { rules?: AuthorizationRule[]; action: string }) {
   if (!rules || rules.length === 0) {

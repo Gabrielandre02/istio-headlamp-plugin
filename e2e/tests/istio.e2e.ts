@@ -82,6 +82,113 @@ test('an L7 policy whose Service has no waypoint is flagged as unenforced', asyn
   await expect(page.getByText('This policy is not enforced for these Services')).toBeVisible();
 });
 
+// ztunnel drops a DENY rule's HTTP attributes, so one with nothing else blocks
+// nothing. The page once said "ztunnel will deny" here (#37).
+test('a selector DENY policy with only L7 rules is shown as blocking nothing', async ({ page }) => {
+  await go(page, '/istio/authorizationpolicies/shop/block-legacy-paths');
+  await expect(page.getByText('L7 — ztunnel blocks nothing')).toBeVisible();
+  await expect(page.getByText('ztunnel enforces none of this DENY policy')).toBeVisible();
+});
+
+/** The "Enforcement layer" chip on an AuthorizationPolicy page. */
+const enforcementChip = async (page: Page, path: string) => {
+  await go(page, `/istio/authorizationpolicies/${path}`);
+  // The header is a definition list: the chip is the term's next sibling.
+  return page
+    .getByText('Enforcement layer', { exact: true })
+    .locator('xpath=following-sibling::*[1]');
+};
+
+// A selector policy is enforced by whatever carries its workloads: in a
+// sidecar namespace that is the sidecars, even though the cluster runs ztunnel.
+test('a selector policy in a sidecar namespace is left to the sidecars', async ({ page }) => {
+  const chip = await enforcementChip(page, 'legacy/legacy-path-deny');
+  await expect(chip).toContainText('L7 — enforced by sidecars');
+  // Pods can pick their own data plane, so the page says what it judged from.
+  await expect(page.getByText(/judged from the namespace labels/)).toBeVisible();
+});
+
+// Separate entries are OR'd: dropping the path-only one opens a gap rather
+// than blocking more.
+// Another rule may already cover the gap, so it is worded as possible.
+test('a DENY path entry beside a port entry is shown as possibly missing parts', async ({
+  page,
+}) => {
+  const chip = await enforcementChip(page, 'shop/deny-admin-or-port');
+  await expect(chip).toContainText('L7 — ztunnel may miss parts');
+  await expect(page.getByText('ztunnel may let parts of this DENY policy through')).toBeVisible();
+});
+
+test('a DENY entry mixing a port and a path is shown as possibly blocking more', async ({
+  page,
+}) => {
+  const chip = await enforcementChip(page, 'shop/deny-admin-port');
+  await expect(chip).toContainText('L7 — ztunnel may block more than written');
+  await expect(page.getByText('ztunnel may block more than this DENY policy says')).toBeVisible();
+});
+
+// A rule with no conditions matches everything, so the dropped path changes
+// nothing; it once read as letting parts through.
+test('a DENY with a match-all rule is shown as blocking everything either way', async ({
+  page,
+}) => {
+  const chip = await enforcementChip(page, 'shop/deny-all-and-admin');
+  await expect(chip).toContainText('L7 — blocks all, at ztunnel too');
+  await expect(page.getByText('This DENY policy blocks all traffic, at ztunnel too')).toBeVisible();
+});
+
+// Another ALLOW policy may still allow the traffic, so the page says what
+// this policy does rather than that the traffic is denied.
+test('an ALLOW policy with only L7 rules is shown as matching nothing at ztunnel', async ({
+  page,
+}) => {
+  const chip = await enforcementChip(page, 'shop/allow-api-only');
+  await expect(chip).toContainText('L7 — matches nothing at ztunnel');
+  await expect(page.getByText('No rule of this ALLOW policy can match at ztunnel')).toBeVisible();
+  // allRules means no rule can still match there, not that every rule has L7.
+  await expect(page.getByText(/No rule here can still match at ztunnel/)).toBeVisible();
+});
+
+test('an AUDIT policy in an ambient namespace is shown as not enforced by ztunnel', async ({
+  page,
+}) => {
+  const chip = await enforcementChip(page, 'shop/audit-from-legacy');
+  await expect(chip).toContainText('AUDIT — not enforced by ztunnel');
+});
+
+// What ztunnel does with a dry-run policy depends on settings and versions the
+// page cannot read, so it only says the annotation is set.
+test('a dry-run policy is shown without a claimed effect', async ({ page }) => {
+  const chip = await enforcementChip(page, 'shop/deny-admin-dry-run');
+  await expect(chip).toContainText('dry run annotation set');
+  await expect(page.getByText('This policy has the dry-run annotation')).toBeVisible();
+});
+
+// Remote IP blocks come from X-Forwarded-For, so ztunnel cannot match them.
+test('remoteIpBlocks counts as L7 and blocks nothing at ztunnel', async ({ page }) => {
+  await go(page, '/istio/authorizationpolicies');
+  const row = page.getByRole('row').filter({ hasText: 'deny-remote-ip' });
+  await expect(row).toContainText('L7');
+  const chip = await enforcementChip(page, 'shop/deny-remote-ip');
+  await expect(chip).toContainText('L7 — ztunnel blocks nothing');
+});
+
+test('a policy in a namespace with both data plane labels says some pods may be ambient', async ({
+  page,
+}) => {
+  const chip = await enforcementChip(page, 'e2e-dual-dataplane/mixed-path-deny');
+  await expect(chip).toContainText('L7 — sidecars, pods may be ambient');
+});
+
+// Injection ignores the ambient label, so new pods in this namespace get a sidecar.
+test('a namespace with both data plane labels reads as sidecar', async ({ page }) => {
+  await go(page, '/namespaces/e2e-dual-dataplane');
+  const section = istioSection(page);
+  await section.scrollIntoViewIfNeeded();
+  await expect(section.getByText('Sidecar', { exact: true })).toBeVisible();
+  await expect(section.getByText(/dataplane-mode=ambient is ignored/)).toBeVisible();
+});
+
 // The chip once imported a router path that Headlamp does not expose to
 // plugins, and the whole "Applies to" cell failed to render.
 test('a targetRef chip opens the Service within Headlamp', async ({ page }) => {

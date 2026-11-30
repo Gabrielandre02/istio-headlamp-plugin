@@ -40,23 +40,50 @@ export function attachmentKind(spec: Attachable | undefined): AttachmentKind {
 
 /* ------------------------------- AuthorizationPolicy ------------------------------- */
 
-/**
- * Operation fields ztunnel cannot evaluate. Ports and IP blocks are L4 and are
- * enforced everywhere; these require a proxy that parses the request.
+/*
+ * What ztunnel can enforce, as allowlists: istiod converts a policy for
+ * ztunnel by keeping these and treating every other attribute as HTTP, so a
+ * field Istio adds later is L7 here too rather than silently L4.
  *
- * @see https://istio.io/latest/docs/ambient/usage/l7-features/
+ * @see https://istio.io/latest/docs/ambient/usage/l4-policy/
+ * @see istio/istio pilot/pkg/serviceregistry/ambient/authorization.go
  */
-const L7_OPERATION_FIELDS = ['hosts', 'notHosts', 'methods', 'notMethods', 'paths', 'notPaths'];
 
-const L7_CONDITION_PREFIXES = [
-  'request.headers',
-  'request.auth',
-  'request.url_path',
-  'request.host',
-  'request.method',
-  'connection.sni',
-  'experimental.envoy.filters',
-];
+/** `to.operation` fields ztunnel enforces; hosts, methods and paths are HTTP. */
+export const L4_OPERATION_FIELDS: ReadonlySet<string> = new Set(['ports', 'notPorts']);
+
+/**
+ * `from.source` fields ztunnel enforces. Request principals come from a JWT
+ * and remote IP blocks from X-Forwarded-For or the proxy protocol, both HTTP.
+ */
+export const L4_SOURCE_FIELDS: ReadonlySet<string> = new Set([
+  'principals',
+  'notPrincipals',
+  'namespaces',
+  'notNamespaces',
+  'ipBlocks',
+  'notIpBlocks',
+  'serviceAccounts',
+  'notServiceAccounts',
+]);
+
+/** `when` keys ztunnel enforces; `remote.ip`, `request.*` and the rest are HTTP. */
+export const L4_CONDITION_KEYS: ReadonlySet<string> = new Set([
+  'source.ip',
+  'source.namespace',
+  'source.principal',
+  'destination.ip',
+  'destination.port',
+]);
+
+const SOURCE_NOTES: Record<string, string> = {
+  requestPrincipals: ' (JWT)',
+  notRequestPrincipals: ' (JWT)',
+  remoteIpBlocks: ' (client IP from X-Forwarded-For)',
+  notRemoteIpBlocks: ' (client IP from X-Forwarded-For)',
+};
+
+const nonEmpty = (value: unknown) => Array.isArray(value) && value.length > 0;
 
 /**
  * Rule paths that require L7 processing, e.g.
@@ -67,26 +94,117 @@ export function l7Requirements(rules: AuthorizationRule[] | undefined): string[]
   const found: string[] = [];
   rules?.forEach((rule, ri) => {
     rule.to?.forEach((to, ti) => {
-      L7_OPERATION_FIELDS.forEach(field => {
-        const value = (to.operation as Record<string, unknown> | undefined)?.[field];
-        if (Array.isArray(value) && value.length > 0) {
+      Object.entries((to.operation ?? {}) as Record<string, unknown>).forEach(([field, value]) => {
+        if (nonEmpty(value) && !L4_OPERATION_FIELDS.has(field)) {
           found.push(`rules[${ri}].to[${ti}].operation.${field}`);
         }
       });
     });
     rule.when?.forEach((cond, ci) => {
       const key = cond.key ?? '';
-      if (L7_CONDITION_PREFIXES.some(p => key.startsWith(p))) {
+      if (key && !L4_CONDITION_KEYS.has(key)) {
         found.push(`rules[${ri}].when[${ci}].key = ${key}`);
       }
     });
     rule.from?.forEach((from, fi) => {
-      if (from.source?.requestPrincipals?.length || from.source?.notRequestPrincipals?.length) {
-        found.push(`rules[${ri}].from[${fi}].source.requestPrincipals (JWT)`);
-      }
+      Object.entries((from.source ?? {}) as Record<string, unknown>).forEach(([field, value]) => {
+        if (nonEmpty(value) && !L4_SOURCE_FIELDS.has(field)) {
+          found.push(`rules[${ri}].from[${fi}].source.${field}${SOURCE_NOTES[field] ?? ''}`);
+        }
+      });
     });
   });
   return found;
+}
+
+/** One rule as ztunnel ends up with it. */
+export interface ZtunnelRule {
+  index: number;
+  /** The rule uses attributes ztunnel cannot evaluate. */
+  http: boolean;
+  /**
+   * The rule can still match at ztunnel once those attributes are dropped. In
+   * an ALLOW policy a rule with HTTP attributes is removed outright; in a DENY
+   * policy it stays, and only matches if every clause kept an L4 attribute.
+   */
+  matches: boolean;
+  /**
+   * DENY: an entry keeps its L4 part and loses its L7 one, so the rule matches
+   * more than written: `{ports: [8080], paths: [/admin]}` blocks all of 8080.
+   */
+  broadens: boolean;
+  /**
+   * DENY: an entry with only L7 attributes is dropped while its clause lives
+   * on through other entries, so what only that entry matched gets through:
+   * in `[{paths: [/admin]}, {ports: [8080]}]`, `/admin` on other ports does.
+   */
+  drops: boolean;
+  /**
+   * The rule has no `to`, `from` or `when`, so it matches every request, as
+   * written and at ztunnel alike: whatever the other rules lose, a DENY policy
+   * holding it blocks everything either way.
+   */
+  matchesAll: boolean;
+}
+
+type EntryKind = 'l4' | 'mixed' | 'l7' | 'empty';
+
+/** What istiod keeps of one to/from entry: its L4 attributes, if any. */
+function entryKind(fields: unknown, l4: ReadonlySet<string>): EntryKind {
+  const set = Object.entries((fields ?? {}) as Record<string, unknown>).filter(([, v]) =>
+    nonEmpty(v)
+  );
+  const hasL4 = set.some(([field]) => l4.has(field));
+  const hasL7 = set.some(([field]) => !l4.has(field));
+  if (hasL4) return hasL7 ? 'mixed' : 'l4';
+  return hasL7 ? 'l7' : 'empty';
+}
+
+/**
+ * How istiod hands a policy's rules to ztunnel, following `handleRule` in
+ * pilot/pkg/serviceregistry/ambient/authorization.go, and how ztunnel's
+ * `matches` in src/rbac.rs reads them.
+ *
+ * A rule is an AND of clauses: one for `to`, one for `from`, one per `when`.
+ * A clause is an OR of entries, and each entry keeps only its L4 attributes.
+ * An entry left empty matches nothing at ztunnel (it is skipped, not
+ * match-all); a clause with no entry left voids the whole rule. A rule with no
+ * clauses at all matches everything.
+ */
+export function ztunnelRules(
+  action: string | undefined,
+  rules: AuthorizationRule[] | undefined
+): ZtunnelRule[] {
+  return (rules ?? []).map((rule, index) => {
+    const http = l7Requirements([rule]).length > 0;
+    if (http && (action ?? 'ALLOW') === 'ALLOW') {
+      return { index, http, matches: false, broadens: false, drops: false, matchesAll: false };
+    }
+
+    const entryClauses: EntryKind[][] = [];
+    if (rule.to?.length) {
+      entryClauses.push(rule.to.map(t => entryKind(t.operation, L4_OPERATION_FIELDS)));
+    }
+    if (rule.from?.length) {
+      entryClauses.push(rule.from.map(f => entryKind(f.source, L4_SOURCE_FIELDS)));
+    }
+    const conditionsHold = (rule.when ?? []).every(
+      cond =>
+        L4_CONDITION_KEYS.has(cond.key ?? '') && (nonEmpty(cond.values) || nonEmpty(cond.notValues))
+    );
+    const matches =
+      conditionsHold &&
+      entryClauses.every(clause => clause.some(kind => kind === 'l4' || kind === 'mixed'));
+    const entries = entryClauses.flat();
+    return {
+      index,
+      http,
+      matches,
+      broadens: matches && entries.includes('mixed'),
+      drops: matches && entries.includes('l7'),
+      matchesAll: entryClauses.length === 0 && !rule.when?.length,
+    };
+  });
 }
 
 /**

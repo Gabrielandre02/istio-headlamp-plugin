@@ -1,5 +1,8 @@
+import { AuthorizationRule } from '../resources/types';
+import { ztunnelRules } from './analyze';
+import { InjectorState } from './injectionParse';
 import { WAYPOINT_FOR } from './labels';
-import { resolveWaypoint } from './mesh';
+import { namespaceMeshState, resolveWaypoint } from './mesh';
 
 /**
  * Whether an AuthorizationPolicy's L7 rules are actually enforced.
@@ -11,27 +14,103 @@ import { resolveWaypoint } from './mesh';
  *     that uses a workload selector, or neither selector nor targetRef, is
  *     enforced by ztunnel no matter which waypoint the namespace points at.
  *
- *  2. ztunnel cannot evaluate L7. Faced with L7 conditions it does not
- *     silently ignore them: the policy **fails closed and denies**.
+ *  2. ztunnel cannot evaluate L7, and what it does instead depends on the
+ *     action. In an ALLOW policy a rule with HTTP attributes never matches,
+ *     so the traffic it would allow is denied. In a DENY policy the HTTP
+ *     attributes are dropped: a rule left with no L4 part blocks nothing, and
+ *     one that keeps an L4 part blocks more than written. AUDIT and CUSTOM
+ *     never reach ztunnel at all.
  *
- * So the dangerous case is not "rules quietly skipped", it is traffic being
- * dropped by a policy the author believed a waypoint was handling.
+ * And ztunnel only matters where workloads are in ambient mode. A policy in a
+ * sidecar namespace is enforced by the sidecars, which handle L7, whatever
+ * else the cluster runs.
  *
- * @see https://istio.io/latest/docs/ambient/usage/l7-features/
+ * @see https://istio.io/latest/docs/ambient/usage/l4-policy/
+ * @see istio/istio pilot/pkg/serviceregistry/ambient/authorization.go
  */
 export type L7Coverage =
+  /**
+   * `istio.io/dry-run` is on. Sidecars and waypoints only log what it would
+   * decide; in ambient mode it depends on settings and versions this page
+   * cannot read, so no effect is claimed.
+   */
+  | { state: 'dry-run'; requirements: string[] }
   /** Not enough was readable to judge: still loading, or RBAC hid something. */
   | { state: 'unknown'; requirements: string[]; reason: string }
   /** No L7 requirements and no targetRef; classifies the policy as L4-only. */
   | { state: 'l4'; requirements: [] }
-  /** Not an ambient mesh; the sidecars of the selected workloads enforce L7. */
-  | { state: 'sidecar'; requirements: string[] }
+  /** The selected workloads run sidecars, which enforce L7 themselves. */
+  | {
+      state: 'sidecar';
+      requirements: string[];
+      /**
+       * Set when the namespace also carries the ambient label: its pods
+       * without a sidecar (created before injection was on, or opted out)
+       * may be in ambient mode, where ztunnel enforces the policy instead.
+       * Read from labels, so whether any such pod exists is not known.
+       */
+      ambientPods?: boolean;
+      /** ztunnel could not be read, so whether those pods are captured is open. */
+      ambientUnconfirmed?: boolean;
+      /** The injector webhooks could not be read to confirm the sidecars. */
+      injectorUnverified?: boolean;
+      /** The policy's action, which decides what happens to those ambient pods. */
+      action?: string;
+      /**
+       * The policy is in the mesh root namespace, so it reaches matching
+       * workloads in every namespace; the root's own labels say nothing.
+       */
+      scope?: 'mesh';
+    }
   /** The targets attach to programmed, addressed waypoint or gateway proxies. */
   | { state: 'covered'; requirements: string[]; via: string[]; through: 'waypoint' | 'gateway' }
   /** A targetRef names something that does not exist, so nothing enforces it. */
   | { state: 'dangling'; requirements: string[]; missing: string[]; targetKind: string }
-  /** ztunnel has to enforce this, and L7 conditions make it deny everything. */
-  | { state: 'ztunnel-denies'; requirements: string[]; reason: string }
+  /**
+   * ztunnel enforces this ALLOW policy, and its rules with L7 attributes never
+   * match there. What they would allow is denied unless another rule, or
+   * another ALLOW policy on the same workloads, allows it.
+   */
+  | {
+      state: 'ztunnel-denies';
+      requirements: string[];
+      reason: string;
+      /** No rule can match at ztunnel, so this policy allows nothing there. */
+      allRules: boolean;
+      /** A mesh-wide policy: this applies to ambient workloads only. */
+      scope?: 'mesh';
+    }
+  /**
+   * ztunnel enforces this DENY policy without its L7 attributes. Two effects
+   * are certain: `none` blocks nothing, and `all` blocks everything, as
+   * written, because a rule with no conditions matches every request. The
+   * others describe rules, not traffic, since another rule of the policy may
+   * already cover what one loses or gains: `broader` has a rule that matches
+   * more than written, `partial` one that matches less, `mixed` both.
+   */
+  | {
+      state: 'ztunnel-deny-gaps';
+      requirements: string[];
+      reason: string;
+      effect: 'none' | 'all' | 'broader' | 'partial' | 'mixed';
+      /** Rules with no conditions, which match every request. */
+      matchAll?: number[];
+      /** Rules with an entry that lost its L7 part and matches more. */
+      broader: number[];
+      /** Rules that keep matching but lost an entry that had only L7 attributes. */
+      dropped: number[];
+      /** Rules with L7 attributes that cannot match at all. */
+      skipped: number[];
+      scope?: 'mesh';
+    }
+  /** AUDIT or CUSTOM: istiod never gives the policy to ztunnel. */
+  | {
+      state: 'ztunnel-unsupported';
+      requirements: string[];
+      reason: string;
+      action: string;
+      scope?: 'mesh';
+    }
   /**
    * Attached by targetRef to Services that route through no waypoint, so the
    * policy binds to nothing and no proxy applies it. Unlike the ztunnel case
@@ -47,11 +126,15 @@ export type L7Coverage =
     };
 
 export interface L7Subject {
-  metadata: { namespace?: string };
+  metadata: { namespace?: string; annotations?: Record<string, string> };
+  /** Headlamp's cluster for the object, set when several are selected. */
+  cluster?: string;
   l7Requirements: string[];
   targetRefs: Array<{ group?: string; kind?: string; name?: string; namespace?: string }>;
   /** `targetRef`, `selector` or `namespace`, as Istio resolves attachment. */
   attachmentKind: 'targetRef' | 'selector' | 'namespace';
+  /** The action (ALLOW when unset) and rules decide what ztunnel makes of L7. */
+  spec?: { action?: string; rules?: AuthorizationRule[] };
 }
 
 /**
@@ -90,10 +173,23 @@ export interface L7Inputs {
   /** Gateway API resources are still loading. */
   gatewayLoading?: boolean;
   /** null means not readable: still loading, or RBAC refused it. */
-  namespaces: Array<{ metadata: { name: string; labels?: Record<string, string> } }> | null;
+  namespaces: Array<{
+    metadata: { name: string; labels?: Record<string, string> };
+    cluster?: string;
+  }> | null;
   services: Array<{
     metadata: { name: string; namespace?: string; labels?: Record<string, string> };
   }> | null;
+  /** Decides whether a namespace's sidecar labels actually inject. */
+  injectors?: InjectorState | null;
+  /** The mesh root namespace; a policy there applies across the mesh. */
+  rootNamespace?: string;
+  /**
+   * False when the mesh config could not be read, so `rootNamespace` is the
+   * control-plane namespace by default and the real root may be elsewhere.
+   * Unset means confirmed, for callers that know the root.
+   */
+  rootVerified?: boolean;
 }
 
 interface GatewayStatus {
@@ -128,11 +224,177 @@ function hasProgrammedAddress(gateway: {
   );
 }
 
+/**
+ * A selector or namespace-wide policy. Only a targetRef puts a policy on a
+ * waypoint, so this one is enforced where its workloads' traffic is: by their
+ * sidecars, or by ztunnel when they are in ambient mode. Which of the two is
+ * read from the policy's namespace, not from whether the cluster runs ztunnel
+ * somewhere.
+ */
+function selectorCoverage(
+  policy: L7Subject,
+  inputs: L7Inputs,
+  requirements: string[],
+  action: string
+): L7Coverage {
+  const policyNs = policy.metadata.namespace;
+  // Judged from the namespace's labels: a pod can still opt out on its own.
+  const reason =
+    (policy.attachmentKind === 'selector'
+      ? 'the policy uses a workload selector, which attaches it to ztunnel rather than a waypoint'
+      : 'the policy has neither selector nor targetRef, so it applies through ztunnel') +
+    (inputs.rootNamespace && policyNs === inputs.rootNamespace
+      ? ''
+      : `, and namespace ${policyNs} is labelled for ambient mode`);
+  const unconfirmed = () => ambientUnconfirmed(inputs, requirements);
+
+  // A policy in the root namespace reaches every namespace, its selector
+  // included. With the root unconfirmed, this namespace may be the root and
+  // the policy mesh-wide, so neither data plane can be named.
+  // Without ztunnel every workload enforces it in its sidecar, root or not.
+  if (inputs.rootVerified === false && (inputs.ambientEnabled || inputs.ambientUnknown)) {
+    return {
+      state: 'unknown',
+      requirements,
+      reason:
+        'the mesh root namespace is not confirmed (mesh config not readable, or its revisions disagree), so whether this policy applies mesh-wide is unknown',
+    };
+  }
+
+  // The root namespace's policies reach every namespace: sidecar workloads
+  // enforce them themselves, and ztunnel does for ambient ones.
+  if (inputs.rootNamespace && policyNs === inputs.rootNamespace) {
+    if (inputs.ambientUnknown) return unconfirmed();
+    if (!inputs.ambientEnabled) return { state: 'sidecar', requirements, scope: 'mesh' };
+    return ztunnelVerdict(policy, requirements, action, reason, 'mesh');
+  }
+
+  // With several clusters selected the same name can exist in each, and only
+  // the policy's own cluster says which data plane applies.
+  const ns =
+    inputs.namespaces === null
+      ? null
+      : inputs.namespaces.find(
+          n =>
+            n.metadata.name === policyNs &&
+            (!policy.cluster || !n.cluster || n.cluster === policy.cluster)
+        ) ?? null;
+  const dataPlane = namespaceMeshState(ns as any, inputs.injectors);
+  switch (dataPlane.mode) {
+    case 'sidecar': {
+      // Pods without a sidecar are only in ambient if ztunnel runs; when it
+      // could not be read, that stays open rather than being dropped.
+      const ambientPossible =
+        dataPlane.ambientIgnored && (inputs.ambientEnabled || inputs.ambientUnknown);
+      return {
+        state: 'sidecar',
+        requirements,
+        action,
+        ...(ambientPossible ? { ambientPods: true } : {}),
+        ...(ambientPossible && inputs.ambientUnknown ? { ambientUnconfirmed: true } : {}),
+        ...(dataPlane.injectorUnverified ? { injectorUnverified: true } : {}),
+      };
+    }
+    case 'ambient':
+      if (inputs.ambientUnknown) return unconfirmed();
+      if (!inputs.ambientEnabled) {
+        return {
+          state: 'unknown',
+          requirements,
+          reason: `namespace ${policyNs} is labelled for ambient mode, but no ztunnel was found`,
+        };
+      }
+      return ztunnelVerdict(policy, requirements, action, reason);
+    case 'unknown':
+      return {
+        state: 'unknown',
+        requirements,
+        reason: `namespace ${policyNs} could not be read, so it is unknown whether sidecars or ztunnel enforce it`,
+      };
+    default:
+      return {
+        state: 'unknown',
+        requirements,
+        reason: `namespace ${policyNs} is not in the mesh (${dataPlane.reason}), so only workloads that join it on their own are covered`,
+      };
+  }
+}
+
+export const DRY_RUN_ANNOTATION = 'istio.io/dry-run';
+
+/** istiod reads the annotation with Go's strconv.ParseBool. */
+export function isDryRun(value: string | undefined): boolean {
+  return ['1', 't', 'T', 'TRUE', 'true', 'True'].includes(value ?? '');
+}
+
+/** ztunnel's DaemonSet could not be read, so ambient mode is not known. */
+function ambientUnconfirmed(inputs: L7Inputs, requirements: string[]): L7Coverage {
+  const where = (inputs.ambientUnknownNamespaces ?? []).join(', ');
+  return {
+    state: 'unknown',
+    requirements,
+    reason: where
+      ? `cannot list DaemonSets in ${where}, so ambient mode is unconfirmed`
+      : 'ambient mode could not be confirmed',
+  };
+}
+
+/** What ztunnel makes of a policy, given its action and rules. */
+function ztunnelVerdict(
+  policy: L7Subject,
+  requirements: string[],
+  action: string,
+  reason: string,
+  scope?: 'mesh'
+): L7Coverage {
+  if (action !== 'ALLOW' && action !== 'DENY') {
+    return { state: 'ztunnel-unsupported', requirements, reason, action, scope };
+  }
+  // An ALLOW or DENY policy with no L7 attributes never gets here: it is L4.
+  const rules = ztunnelRules(action, policy.spec?.rules);
+  const http = rules.filter(r => r.http);
+  if (action === 'ALLOW') {
+    return {
+      state: 'ztunnel-denies',
+      requirements,
+      reason,
+      // Whether any rule can still match there, not just which have L7.
+      allRules: !rules.some(r => r.matches),
+      scope,
+    };
+  }
+  const broader = rules.filter(r => r.broadens).map(r => r.index);
+  const dropped = rules.filter(r => r.drops).map(r => r.index);
+  const skipped = http.filter(r => !r.matches).map(r => r.index);
+  const matchAll = rules.filter(r => r.matchesAll).map(r => r.index);
+  const gaps = dropped.length + skipped.length > 0;
+  return {
+    state: 'ztunnel-deny-gaps',
+    requirements,
+    reason,
+    // Only `none` and `all` are claims about traffic; whether a rule's loss or
+    // gain shows in traffic depends on what the other rules already cover.
+    effect: !rules.some(r => r.matches)
+      ? 'none'
+      : matchAll.length
+      ? 'all'
+      : broader.length
+      ? gaps
+        ? 'mixed'
+        : 'broader'
+      : 'partial',
+    ...(matchAll.length ? { matchAll } : {}),
+    broader,
+    dropped,
+    skipped,
+    scope,
+  };
+}
+
 export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Coverage {
   const {
     ambientEnabled,
     ambientUnknown,
-    ambientUnknownNamespaces,
     loading,
     waypoints,
     gateways,
@@ -143,9 +405,22 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
   } = inputs;
 
   const requirements = policy.l7Requirements;
+  // Sidecars and waypoints only log a dry-run policy's decision. ztunnel does
+  // not get it unless a feature flag is on, and before 1.29 a ztunnel that
+  // does get it may enforce it; neither is readable here, so say only that the
+  // annotation is set rather than claim an effect.
+  if (isDryRun(policy.metadata.annotations?.[DRY_RUN_ANNOTATION])) {
+    return { state: 'dry-run', requirements };
+  }
+  const action = policy.spec?.action ?? 'ALLOW';
   // L4 attributes do not make a targetRef policy a ztunnel policy. It still
   // needs the Service or Gateway named by the targetRef to bind to a proxy.
-  if (requirements.length === 0 && policy.attachmentKind !== 'targetRef') {
+  // And AUDIT or CUSTOM is not L4 for ztunnel at all: it never gets them.
+  if (
+    requirements.length === 0 &&
+    policy.attachmentKind !== 'targetRef' &&
+    (action === 'ALLOW' || action === 'DENY')
+  ) {
     return { state: 'l4', requirements: [] };
   }
 
@@ -155,42 +430,16 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
     return { state: 'unknown', requirements, reason: 'still reading the mesh state' };
   }
 
+  if (policy.attachmentKind !== 'targetRef') {
+    return selectorCoverage(policy, inputs, requirements, action);
+  }
+
   // An unread ztunnel is not a sidecar mesh. Answering "enforced by sidecars"
   // here would reassure someone whose ambient mesh has ztunnel denying this
   // policy outright.
-  if (ambientUnknown) {
-    const where = (ambientUnknownNamespaces ?? []).join(', ');
-    return {
-      state: 'unknown',
-      requirements,
-      reason: where
-        ? `cannot list DaemonSets in ${where}, so ambient mode is unconfirmed`
-        : 'ambient mode could not be confirmed',
-    };
-  }
-
-  if (!ambientEnabled && policy.attachmentKind !== 'targetRef') {
-    return { state: 'sidecar', requirements };
-  }
+  if (ambientUnknown) return ambientUnconfirmed(inputs, requirements);
 
   const policyNs = policy.metadata.namespace;
-
-  // Attachment decides the enforcement point before anything else does.
-  //
-  // Only a targetRef puts a policy on a waypoint. A selector-based policy, and
-  // a namespace-wide one, are ztunnel's regardless of any use-waypoint label on
-  // the namespace, which is why reading that label here used to report a
-  // waypoint that never sees the policy.
-  if (policy.attachmentKind !== 'targetRef') {
-    return {
-      state: 'ztunnel-denies',
-      requirements,
-      reason:
-        policy.attachmentKind === 'selector'
-          ? 'the policy uses a workload selector, which attaches it to ztunnel rather than a waypoint'
-          : 'the policy has neither selector nor targetRef, so it applies through ztunnel',
-    };
-  }
 
   const targets = policy.targetRefs;
 

@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { L7Inputs, L7Subject, resolveL7Coverage } from '../lib/l7decision';
+import { l7Requirements } from '../lib/analyze';
+import { isDryRun, L7Inputs, L7Subject, resolveL7Coverage } from '../lib/l7decision';
+import { AuthorizationRule } from '../resources/types';
+import { unreadable, withDefaultTag, withoutDefaultTag } from './injectorFixtures';
 
 /**
  * The cases that decide whether this plugin can be trusted for a security
@@ -35,9 +38,13 @@ const READY: L7Inputs = {
   loading: false,
   waypoints: [waypoint('shop-waypoint', 'shop')],
   gateways: [waypoint('shop-waypoint', 'shop')],
-  namespaces: [namespace('shop')],
+  namespaces: [namespace('shop', { 'istio.io/dataplane-mode': 'ambient' })],
   services: [service('reviews', 'shop', { 'istio.io/use-waypoint': 'shop-waypoint' })],
+  rootNamespace: 'istio-system',
 };
+
+/** A namespace whose pods get sidecars, in a cluster that also runs ztunnel. */
+const SIDECAR_NS = [namespace('shop', { 'istio-injection': 'enabled' })];
 
 const policy = (over: Partial<L7Subject> = {}): L7Subject => ({
   metadata: { namespace: 'shop' },
@@ -202,7 +209,12 @@ describe('resolveL7Coverage', () => {
   it('does not credit a waypoint for a namespace-wide policy', () => {
     const result = resolveL7Coverage(policy({ attachmentKind: 'namespace', targetRefs: [] }), {
       ...READY,
-      namespaces: [namespace('shop', { 'istio.io/use-waypoint': 'shop-waypoint' })],
+      namespaces: [
+        namespace('shop', {
+          'istio.io/dataplane-mode': 'ambient',
+          'istio.io/use-waypoint': 'shop-waypoint',
+        }),
+      ],
     });
     expect(result.state).toBe('ztunnel-denies');
   });
@@ -221,7 +233,8 @@ describe('resolveL7Coverage', () => {
         namespaces: [namespace('istio-system', { 'istio.io/use-waypoint': 'shop-waypoint' })],
       }
     );
-    expect(result.state).toBe('ztunnel-denies');
+    // Mesh-wide, so this holds for ambient workloads; sidecars enforce it themselves.
+    expect(result).toMatchObject({ state: 'ztunnel-denies', scope: 'mesh' });
   });
 
   /* ------------------------- labels are not evidence ------------------------- */
@@ -469,6 +482,7 @@ describe('resolveL7Coverage', () => {
       resolveL7Coverage(policy({ attachmentKind: 'selector', targetRefs: [] }), {
         ...READY,
         ambientEnabled: false,
+        namespaces: SIDECAR_NS,
       }).state
     ).toBe('sidecar');
   });
@@ -503,9 +517,681 @@ describe('an unread ztunnel', () => {
   });
 
   it('reads a listed, absent ztunnel as a sidecar mesh', () => {
-    const absent: L7Inputs = { ...READY, ambientEnabled: false, ambientUnknown: false };
+    const absent: L7Inputs = {
+      ...READY,
+      ambientEnabled: false,
+      ambientUnknown: false,
+      namespaces: SIDECAR_NS,
+    };
     expect(
       resolveL7Coverage(policy({ attachmentKind: 'selector', targetRefs: [] }), absent).state
     ).toBe('sidecar');
+  });
+});
+
+/**
+ * A selector policy as istiod would hand it to ztunnel (#37). The action and
+ * rules decide the outcome: ALLOW fails closed, DENY drops its L7 parts, and
+ * AUDIT and CUSTOM never reach ztunnel.
+ */
+const selectorPolicy = (action: string, rules: AuthorizationRule[], ns = 'shop'): L7Subject => ({
+  metadata: { namespace: ns },
+  l7Requirements: l7Requirements(rules),
+  targetRefs: [],
+  attachmentKind: 'selector',
+  spec: { action, rules },
+});
+
+const paths = { to: [{ operation: { paths: ['/admin'] } }] };
+const fromShop = { from: [{ source: { namespaces: ['shop'] } }] };
+
+describe('what ztunnel makes of an action', () => {
+  it('denies what an ALLOW policy with only L7 rules would allow', () => {
+    expect(resolveL7Coverage(selectorPolicy('ALLOW', [paths]), READY)).toMatchObject({
+      state: 'ztunnel-denies',
+      allRules: true,
+    });
+  });
+
+  it('says when only some ALLOW rules are lost', () => {
+    expect(resolveL7Coverage(selectorPolicy('ALLOW', [fromShop, paths]), READY)).toMatchObject({
+      state: 'ztunnel-denies',
+      allRules: false,
+    });
+  });
+
+  // The case that reads as "/admin is blocked" while nothing is.
+  it('reports a DENY policy with only L7 attributes as blocking nothing', () => {
+    expect(resolveL7Coverage(selectorPolicy('DENY', [paths]), READY)).toMatchObject({
+      state: 'ztunnel-deny-gaps',
+      effect: 'none',
+      skipped: [0],
+    });
+  });
+
+  it('reports a DENY entry mixing a port and a path as broader than written', () => {
+    const mixed = { to: [{ operation: { ports: ['8080'], paths: ['/admin'] } }] };
+    expect(resolveL7Coverage(selectorPolicy('DENY', [mixed]), READY)).toMatchObject({
+      state: 'ztunnel-deny-gaps',
+      effect: 'broader',
+      broader: [0],
+    });
+  });
+
+  // istiod ANDs a rule's clauses, and a clause left empty matches nothing, so
+  // an L4 `from` does not rescue an L7-only `to`.
+  it('voids a DENY rule whose to clause is L7 only, even with an L4 from clause', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('DENY', [{ ...fromShop, ...paths }]), READY)
+    ).toMatchObject({ state: 'ztunnel-deny-gaps', effect: 'none' });
+  });
+
+  it('voids a DENY rule with an L7 condition', () => {
+    const rule = { ...fromShop, when: [{ key: 'request.headers[x-admin]', values: ['1'] }] };
+    expect(resolveL7Coverage(selectorPolicy('DENY', [rule]), READY)).toMatchObject({
+      state: 'ztunnel-deny-gaps',
+      effect: 'none',
+    });
+  });
+
+  it('keeps the L4 rules of a DENY policy and skips the L7 ones', () => {
+    expect(resolveL7Coverage(selectorPolicy('DENY', [fromShop, paths]), READY)).toMatchObject({
+      state: 'ztunnel-deny-gaps',
+      effect: 'partial',
+      broader: [],
+      skipped: [1],
+    });
+  });
+
+  it.each(['AUDIT', 'CUSTOM'])('reports %s as not enforced by ztunnel, L7 or not', action => {
+    expect(resolveL7Coverage(selectorPolicy(action, [fromShop]), READY)).toMatchObject({
+      state: 'ztunnel-unsupported',
+      action,
+    });
+    expect(resolveL7Coverage(selectorPolicy(action, [paths]), READY).state).toBe(
+      'ztunnel-unsupported'
+    );
+  });
+});
+
+describe('which data plane enforces a selector policy', () => {
+  // The normal state of a cluster moving from sidecars to ambient.
+  it('leaves a sidecar namespace to its sidecars even when ztunnel runs', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('DENY', [paths]), { ...READY, namespaces: SIDECAR_NS }).state
+    ).toBe('sidecar');
+    expect(
+      resolveL7Coverage(selectorPolicy('CUSTOM', [paths]), { ...READY, namespaces: SIDECAR_NS })
+        .state
+    ).toBe('sidecar');
+  });
+
+  it('treats a namespace with both labels as sidecar while injection applies', () => {
+    const both = [
+      namespace('shop', { 'istio.io/dataplane-mode': 'ambient', 'istio-injection': 'enabled' }),
+    ];
+    // Its pods without a sidecar are in ambient, where ztunnel applies the policy.
+    expect(
+      resolveL7Coverage(selectorPolicy('ALLOW', [paths]), { ...READY, namespaces: both })
+    ).toMatchObject({ state: 'sidecar', ambientPods: true });
+    expect(
+      resolveL7Coverage(selectorPolicy('ALLOW', [paths]), { ...READY, namespaces: SIDECAR_NS })
+    ).not.toHaveProperty('ambientPods');
+  });
+
+  it('names the namespace label the ztunnel verdict rests on', () => {
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), READY);
+    expect(result.state === 'ztunnel-deny-gaps' && result.reason).toContain(
+      'namespace shop is labelled for ambient mode'
+    );
+  });
+
+  it('does not need ztunnel to be readable for a sidecar namespace', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('ALLOW', [paths]), {
+        ...READY,
+        ambientEnabled: false,
+        ambientUnknown: true,
+        namespaces: SIDECAR_NS,
+      }).state
+    ).toBe('sidecar');
+  });
+
+  it('cannot judge an ambient namespace when no ztunnel was found', () => {
+    const result = resolveL7Coverage(selectorPolicy('ALLOW', [paths]), {
+      ...READY,
+      ambientEnabled: false,
+    });
+    expect(result.state).toBe('unknown');
+    expect(result.state === 'unknown' && result.reason).toContain('no ztunnel was found');
+  });
+
+  it('cannot judge a namespace that is not in the mesh', () => {
+    const result = resolveL7Coverage(selectorPolicy('ALLOW', [paths]), {
+      ...READY,
+      namespaces: [namespace('shop')],
+    });
+    expect(result.state).toBe('unknown');
+    expect(result.state === 'unknown' && result.reason).toContain('not in the mesh');
+  });
+
+  it('cannot judge a namespace it could not read', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('ALLOW', [paths]), { ...READY, namespaces: null }).state
+    ).toBe('unknown');
+  });
+
+  it('reads a mesh-wide policy as the sidecars’ when no ztunnel runs', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('ALLOW', [paths], 'istio-system'), {
+        ...READY,
+        ambientEnabled: false,
+      }).state
+    ).toBe('sidecar');
+  });
+});
+
+describe('selector policy edge cases', () => {
+  const meshWide = (action: string, rules: AuthorizationRule[]) =>
+    selectorPolicy(action, rules, 'istio-system');
+
+  it('cannot judge a mesh-wide policy while ztunnel cannot be read', () => {
+    const result = resolveL7Coverage(meshWide('DENY', [paths]), {
+      ...READY,
+      ambientEnabled: false,
+      ambientUnknown: true,
+      ambientUnknownNamespaces: ['kube-system'],
+    });
+    expect(result.state).toBe('unknown');
+    expect(result.state === 'unknown' && result.reason).toContain('kube-system');
+  });
+
+  it('marks a mesh-wide verdict as applying to ambient workloads', () => {
+    expect(resolveL7Coverage(meshWide('DENY', [paths]), READY)).toMatchObject({
+      state: 'ztunnel-deny-gaps',
+      effect: 'none',
+      scope: 'mesh',
+    });
+    expect(resolveL7Coverage(meshWide('AUDIT', [fromShop]), READY)).toMatchObject({
+      state: 'ztunnel-unsupported',
+      scope: 'mesh',
+    });
+  });
+
+  it('does not name the namespace label for a mesh-wide policy', () => {
+    const result = resolveL7Coverage(meshWide('ALLOW', [paths]), READY);
+    expect(result.state === 'ztunnel-denies' && result.reason).not.toContain('labelled');
+  });
+
+  it('cannot judge an ambient namespace while ztunnel cannot be read', () => {
+    const result = resolveL7Coverage(selectorPolicy('ALLOW', [paths]), {
+      ...READY,
+      ambientUnknown: true,
+    });
+    expect(result).toMatchObject({
+      state: 'unknown',
+      reason: 'ambient mode could not be confirmed',
+    });
+  });
+
+  it('cannot judge a policy whose namespace is missing from the list', () => {
+    const result = resolveL7Coverage(selectorPolicy('ALLOW', [paths], 'elsewhere'), READY);
+    expect(result.state).toBe('unknown');
+    expect(result.state === 'unknown' && result.reason).toContain('could not be read');
+  });
+
+  it('waits while the mesh state is loading', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('DENY', [paths]), { ...READY, loading: true })
+    ).toMatchObject({
+      state: 'unknown',
+      reason: 'still reading the mesh state',
+    });
+  });
+
+  it('names a namespace-wide policy by its attachment', () => {
+    const result = resolveL7Coverage(
+      { ...selectorPolicy('DENY', [paths]), attachmentKind: 'namespace' },
+      READY
+    );
+    expect(result.state === 'ztunnel-deny-gaps' && result.reason).toContain(
+      'neither selector nor targetRef'
+    );
+  });
+
+  // One rule blocks more than written while another blocks nothing.
+  it('reports a DENY with both broader and skipped rules as mixed', () => {
+    const mixed = { to: [{ operation: { ports: ['8080'], paths: ['/admin'] } }] };
+    expect(resolveL7Coverage(selectorPolicy('DENY', [mixed, paths]), READY)).toMatchObject({
+      effect: 'mixed',
+      broader: [0],
+      skipped: [1],
+    });
+  });
+
+  // A policy in the root namespace reaches every namespace, its selector
+  // included, so an unconfirmed root leaves the scope unknown.
+  it('does not judge a selector policy while the root namespace is unconfirmed', () => {
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...READY,
+      rootVerified: false,
+    });
+    expect(result.state).toBe('unknown');
+    expect(result.state === 'unknown' && result.reason).toContain(
+      'root namespace is not confirmed'
+    );
+  });
+
+  // A rule with no L7 attribute can still match nothing at ztunnel, for example
+  // an L4 condition with no values; what counts is whether any rule can match.
+  it('says an ALLOW policy matches nothing when no rule can match at ztunnel', () => {
+    const empty = { when: [{ key: 'source.ip' }] };
+    expect(resolveL7Coverage(selectorPolicy('ALLOW', [empty, paths]), READY)).toMatchObject({
+      state: 'ztunnel-denies',
+      allRules: true,
+    });
+  });
+});
+
+describe('selector policy with the injector webhooks', () => {
+  const both = [
+    namespace('shop', { 'istio.io/dataplane-mode': 'ambient', 'istio.io/rev': 'default' }),
+  ];
+
+  it('treats a namespace no injector selects by its ambient label', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+        ...READY,
+        namespaces: both,
+        injectors: withoutDefaultTag,
+      })
+    ).toMatchObject({ state: 'ztunnel-deny-gaps', effect: 'none' });
+  });
+
+  it('keeps sidecar while an injector selects it', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+        ...READY,
+        namespaces: both,
+        injectors: withDefaultTag,
+      })
+    ).toMatchObject({ state: 'sidecar', ambientPods: true });
+  });
+
+  it('says so when the injectors could not be read', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+        ...READY,
+        namespaces: SIDECAR_NS,
+        injectors: unreadable,
+      })
+    ).toMatchObject({ state: 'sidecar', injectorUnverified: true });
+  });
+});
+
+// A targetRef puts a policy on a waypoint or gateway, a full Envoy that takes
+// every action, so the action does not change that verdict.
+describe('a targetRef policy keeps its waypoint verdict whatever the action', () => {
+  it.each(['DENY', 'AUDIT', 'CUSTOM'])('%s', action => {
+    expect(
+      resolveL7Coverage({ ...policy(), spec: { action, rules: [paths] } }, READY)
+    ).toMatchObject({ state: 'covered', through: 'waypoint' });
+  });
+});
+
+/**
+ * Each row was measured on kind with Istio 1.30.1: the policy selected a pod
+ * in an ambient namespace with no waypoint, serving on ports 8080 and 9090,
+ * and a client in the same namespace called it on both ports at / and
+ * /admin. `measured` is what the traffic did; the verdict has to say the
+ * same, because this is what the page tells people about their security
+ * policy (#37).
+ */
+describe('verdicts match traffic measured on a real ambient mesh', () => {
+  const op = (o: Record<string, string[]>) => ({ operation: o });
+  const fromNs = { from: [{ source: { namespaces: ['shop'] } }] };
+  const L7_ONLY = 'nothing blocked';
+  it.each<{
+    label: string;
+    action: string;
+    rules: AuthorizationRule[];
+    measured: string;
+    verdict: Record<string, unknown>;
+  }>([
+    {
+      label: 'DENY, paths only',
+      action: 'DENY',
+      rules: [{ to: [op({ paths: ['/admin'] })] }],
+      measured: L7_ONLY,
+      verdict: { state: 'ztunnel-deny-gaps', effect: 'none' },
+    },
+    {
+      label: 'DENY, notPaths only',
+      action: 'DENY',
+      rules: [{ to: [op({ notPaths: ['/healthz'] })] }],
+      measured: L7_ONLY,
+      verdict: { state: 'ztunnel-deny-gaps', effect: 'none' },
+    },
+    {
+      label: 'DENY, a port and a path in one entry',
+      action: 'DENY',
+      rules: [{ to: [op({ ports: ['8080'], paths: ['/admin'] })] }],
+      measured: 'all of 8080 blocked, / included',
+      verdict: { state: 'ztunnel-deny-gaps', effect: 'broader', broader: [0], dropped: [] },
+    },
+    {
+      label: 'DENY, a path entry or a port entry',
+      action: 'DENY',
+      rules: [{ to: [op({ paths: ['/admin'] }), op({ ports: ['8080'] })] }],
+      measured: '8080 blocked, /admin on 9090 passes',
+      verdict: { state: 'ztunnel-deny-gaps', effect: 'partial', broader: [], dropped: [0] },
+    },
+    {
+      label: 'DENY, a port-and-path entry or a path entry',
+      action: 'DENY',
+      rules: [{ to: [op({ ports: ['8080'], paths: ['/admin'] }), op({ paths: ['/x'] })] }],
+      measured: 'all of 8080 blocked, 9090 passes',
+      verdict: { state: 'ztunnel-deny-gaps', effect: 'mixed', broader: [0], dropped: [0] },
+    },
+    {
+      label: 'DENY, L4 from and L7 to in one rule',
+      action: 'DENY',
+      rules: [{ ...fromNs, to: [op({ paths: ['/admin'] })] }],
+      measured: L7_ONLY,
+      verdict: { state: 'ztunnel-deny-gaps', effect: 'none' },
+    },
+    {
+      label: 'DENY, L4 to and an L7 condition in one rule',
+      action: 'DENY',
+      rules: [
+        { to: [op({ ports: ['8080'] })], when: [{ key: 'request.headers[x-a]', values: ['1'] }] },
+      ],
+      measured: L7_ONLY,
+      verdict: { state: 'ztunnel-deny-gaps', effect: 'none' },
+    },
+    {
+      label: 'DENY, remoteIpBlocks only',
+      action: 'DENY',
+      rules: [{ from: [{ source: { remoteIpBlocks: ['0.0.0.0/0'] } }] }],
+      measured: L7_ONLY,
+      verdict: { state: 'ztunnel-deny-gaps', effect: 'none' },
+    },
+    {
+      label: 'DENY, namespaces only (L4 control)',
+      action: 'DENY',
+      rules: [fromNs],
+      measured: 'everything blocked',
+      verdict: { state: 'l4' },
+    },
+    {
+      label: 'ALLOW, paths only',
+      action: 'ALLOW',
+      rules: [{ to: [op({ paths: ['/admin'] })] }],
+      measured: 'everything blocked',
+      verdict: { state: 'ztunnel-denies', allRules: true },
+    },
+    {
+      label: 'ALLOW, requestPrincipals only',
+      action: 'ALLOW',
+      rules: [{ from: [{ source: { requestPrincipals: ['*'] } }] }],
+      measured: 'everything blocked',
+      verdict: { state: 'ztunnel-denies', allRules: true },
+    },
+    {
+      label: 'ALLOW, a namespace rule and a path rule',
+      action: 'ALLOW',
+      rules: [fromNs, { to: [op({ paths: ['/admin'] })] }],
+      measured: 'the namespace rule still allows',
+      verdict: { state: 'ztunnel-denies', allRules: false },
+    },
+    {
+      label: 'AUDIT',
+      action: 'AUDIT',
+      rules: [fromNs],
+      measured: 'no effect',
+      verdict: { state: 'ztunnel-unsupported', action: 'AUDIT' },
+    },
+  ])('$label: $measured', ({ action, rules, verdict }) => {
+    expect(resolveL7Coverage(selectorPolicy(action, rules), READY)).toMatchObject(verdict);
+  });
+
+  it('mesh-wide DENY, paths only: nothing blocked', () => {
+    expect(
+      resolveL7Coverage(
+        selectorPolicy('DENY', [{ to: [op({ paths: ['/admin'] })] }], 'istio-system'),
+        READY
+      )
+    ).toMatchObject({ state: 'ztunnel-deny-gaps', effect: 'none', scope: 'mesh' });
+  });
+});
+
+// A dry-run policy only records what it would decide, wherever it attaches.
+describe('a dry-run policy', () => {
+  const dryRun = { 'istio.io/dry-run': 'true' };
+
+  it.each<[string, L7Subject]>([
+    [
+      'a selector DENY with L7 rules',
+      { ...selectorPolicy('DENY', [paths]), metadata: { namespace: 'shop', annotations: dryRun } },
+    ],
+    [
+      'an L4 policy',
+      {
+        ...selectorPolicy('DENY', [fromShop]),
+        metadata: { namespace: 'shop', annotations: dryRun },
+      },
+    ],
+    ['a targetRef policy', policy({ metadata: { namespace: 'shop', annotations: dryRun } })],
+  ])('is reported as dry run, not enforced: %s', (_label, subject) => {
+    expect(resolveL7Coverage(subject, READY).state).toBe('dry-run');
+  });
+
+  it('is judged as usual when the annotation is false', () => {
+    const subject = {
+      ...selectorPolicy('DENY', [paths]),
+      metadata: { namespace: 'shop', annotations: { 'istio.io/dry-run': 'false' } },
+    };
+    expect(resolveL7Coverage(subject, READY).state).toBe('ztunnel-deny-gaps');
+  });
+
+  // istiod parses the value with Go's strconv.ParseBool.
+  it.each([
+    ['true', true],
+    ['True', true],
+    ['TRUE', true],
+    ['1', true],
+    ['t', true],
+    ['T', true],
+    ['false', false],
+    ['0', false],
+    ['yes', false],
+    ['', false],
+    [undefined, false],
+  ])('reads %j as dry run: %s', (value, expected) => {
+    expect(isDryRun(value)).toBe(expected);
+  });
+});
+
+describe('review follow-ups', () => {
+  const both = [
+    namespace('shop', { 'istio.io/dataplane-mode': 'ambient', 'istio-injection': 'enabled' }),
+  ];
+
+  // With no ztunnel, every workload enforces it in its sidecar, root or not.
+  it('does not need the root namespace when the mesh has no ambient', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+        ...READY,
+        ambientEnabled: false,
+        rootVerified: false,
+        namespaces: SIDECAR_NS,
+      }).state
+    ).toBe('sidecar');
+  });
+
+  it('still needs the root namespace while ambient mode is unconfirmed', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+        ...READY,
+        ambientEnabled: false,
+        ambientUnknown: true,
+        rootVerified: false,
+        namespaces: SIDECAR_NS,
+      }).state
+    ).toBe('unknown');
+  });
+
+  // Pods without a sidecar are only in ambient if ztunnel runs.
+  it('does not claim ambient pods when no ztunnel runs', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+        ...READY,
+        ambientEnabled: false,
+        namespaces: both,
+      })
+    ).not.toHaveProperty('ambientPods');
+  });
+
+  it('passes the action on so the note can say what happens to those pods', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('CUSTOM', [fromShop]), { ...READY, namespaces: both })
+    ).toMatchObject({ state: 'sidecar', ambientPods: true, action: 'CUSTOM', requirements: [] });
+  });
+});
+
+// Rules are OR'd within a policy, and ALLOW policies with each other, so a
+// verdict on one rule is not a verdict on the traffic.
+describe('verdicts that depend on how rules combine', () => {
+  const both = [
+    namespace('shop', { 'istio.io/dataplane-mode': 'ambient', 'istio-injection': 'enabled' }),
+  ];
+
+  // `{}` matches every request before and after ztunnel drops the path rule.
+  it('says a DENY with a match-all rule blocks everything, not that parts get through', () => {
+    expect(resolveL7Coverage(selectorPolicy('DENY', [{}, paths]), READY)).toMatchObject({
+      state: 'ztunnel-deny-gaps',
+      effect: 'all',
+      matchAll: [0],
+      skipped: [1],
+    });
+  });
+
+  it('finds the match-all rule wherever it sits', () => {
+    const mixed = { to: [{ operation: { ports: ['8080'], paths: ['/admin'] } }] };
+    expect(resolveL7Coverage(selectorPolicy('DENY', [mixed, paths, {}]), READY)).toMatchObject({
+      effect: 'all',
+      matchAll: [2],
+    });
+  });
+
+  // A port-only entry for the same port already blocks all of it, so the
+  // mixed entry blocks nothing more; the verdict names the rule, and the
+  // label says "may" rather than claim more traffic is blocked.
+  it('still reports a broadened rule beside one that covers it, as a rule change', () => {
+    const portOnly = { to: [{ operation: { ports: ['8080'] } }] };
+    const mixed = { to: [{ operation: { ports: ['8080'], paths: ['/admin'] } }] };
+    expect(resolveL7Coverage(selectorPolicy('DENY', [portOnly, mixed]), READY)).toMatchObject({
+      effect: 'broader',
+      broader: [1],
+    });
+  });
+
+  it('keeps a DENY with no rule left to match as blocking nothing', () => {
+    expect(resolveL7Coverage(selectorPolicy('DENY', [paths]), READY)).toMatchObject({
+      effect: 'none',
+    });
+    expect(resolveL7Coverage(selectorPolicy('DENY', [paths]), READY)).not.toHaveProperty(
+      'matchAll'
+    );
+  });
+
+  // ztunnel could not be read: the pods without a sidecar may still be in
+  // ambient, which the verdict used to drop in favour of "enforced by sidecars".
+  it('keeps ambient pods open in a dual-labelled namespace when ztunnel is unread', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+        ...READY,
+        ambientEnabled: false,
+        ambientUnknown: true,
+        namespaces: both,
+      })
+    ).toMatchObject({ state: 'sidecar', ambientPods: true, ambientUnconfirmed: true });
+  });
+
+  it('does not mark ambient pods unconfirmed once ztunnel is found', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('DENY', [paths]), { ...READY, namespaces: both })
+    ).not.toHaveProperty('ambientUnconfirmed');
+  });
+});
+
+// With several clusters selected, the same namespace name can be ambient in
+// one and sidecar in another; the policy's own cluster decides.
+describe('a namespace name shared across clusters', () => {
+  const inCluster = (cluster: string, labels: Record<string, string>) => ({
+    ...namespace('shop', labels),
+    cluster,
+  });
+  const namespaces = [
+    inCluster('b', { 'istio-injection': 'enabled' }),
+    inCluster('a', { 'istio.io/dataplane-mode': 'ambient' }),
+  ];
+
+  it("reads the policy's own cluster even when another cluster's namespace comes first", () => {
+    expect(
+      resolveL7Coverage(
+        { ...selectorPolicy('DENY', [paths]), cluster: 'a' },
+        { ...READY, namespaces }
+      )
+    ).toMatchObject({ state: 'ztunnel-deny-gaps', effect: 'none' });
+  });
+
+  it('reads the sidecar namespace for a policy in that cluster', () => {
+    expect(
+      resolveL7Coverage(
+        { ...selectorPolicy('DENY', [paths]), cluster: 'b' },
+        { ...READY, namespaces }
+      ).state
+    ).toBe('sidecar');
+  });
+
+  // A single cluster sets no cluster on either side; the name alone decides.
+  it('matches by name when the objects carry no cluster', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+        ...READY,
+        namespaces: [namespace('shop', { 'istio.io/dataplane-mode': 'ambient' })],
+      })
+    ).toMatchObject({ effect: 'none' });
+  });
+});
+
+// The root namespace's policies reach every namespace. Without ztunnel the
+// sidecars across the mesh enforce them, whatever the root itself is labelled.
+describe('a root-namespace policy in a sidecar-only mesh', () => {
+  it('is enforced by sidecars mesh-wide, not by the root namespace labels', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('DENY', [paths], 'istio-system'), {
+        ...READY,
+        ambientEnabled: false,
+        rootVerified: true,
+        namespaces: [namespace('istio-system')],
+      })
+    ).toEqual({
+      state: 'sidecar',
+      requirements: ['rules[0].to[0].operation.paths'],
+      scope: 'mesh',
+    });
+  });
+
+  it('keeps a namespace policy scoped to its namespace', () => {
+    expect(
+      resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+        ...READY,
+        ambientEnabled: false,
+        rootVerified: true,
+        namespaces: SIDECAR_NS,
+      })
+    ).not.toHaveProperty('scope');
   });
 });

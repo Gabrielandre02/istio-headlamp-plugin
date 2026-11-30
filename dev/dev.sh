@@ -77,6 +77,19 @@ case "${1:-}" in
   serve) serve ;;
   e2e)
     shift
+    # The extra samples label a namespace of their own; never relabel one by
+    # that name that something else created. One read: empty means not found,
+    # and any other failure stops here rather than counting as absent.
+    dual=e2e-dual-dataplane
+    found="$(kubectl --context "kind-${CLUSTER}" get namespace "$dual" --ignore-not-found \
+      -o jsonpath='{.metadata.name}/{.metadata.labels.app\.kubernetes\.io/managed-by}')" || {
+      echo "could not read namespace $dual; not applying the e2e samples" >&2
+      exit 1
+    }
+    if [ -n "$found" ] && [ "$found" != "$dual/istio-headlamp-plugin-e2e" ]; then
+      echo "namespace $dual exists and is not managed by the e2e suite; not relabelling it" >&2
+      exit 1
+    fi
     kubectl --context "kind-${CLUSTER}" apply \
       -f dev/sample-istio-config.yaml -f dev/sample-istio-config-extra.yaml >/dev/null
     trap '"${COMPOSE[@]}" down >/dev/null 2>&1 || true' EXIT

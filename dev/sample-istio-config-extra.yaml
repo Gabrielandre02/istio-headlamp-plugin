@@ -161,3 +161,118 @@ spec:
       when:
         - key: request.headers[user-agent]
           notValues: ["kube-probe/*"]
+---
+# Both data plane labels: injection ignores the ambient label, so new pods get
+# a sidecar and the namespace reads as sidecar (#37). The name is the e2e
+# suite's own, and dev.sh refuses to relabel a namespace by that name that
+# does not carry the managed-by label below.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: e2e-dual-dataplane
+  labels:
+    app.kubernetes.io/managed-by: istio-headlamp-plugin-e2e
+    istio.io/dataplane-mode: ambient
+    istio-injection: enabled
+---
+# The policies below select no workload (app: e2e-none), so they change no
+# traffic; they exist to show how ztunnel and sidecars treat each case (#37).
+#
+# Sidecars enforce L7 themselves, whatever else the cluster runs.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: {name: legacy-path-deny, namespace: legacy}
+spec:
+  selector: {matchLabels: {app: e2e-none}}
+  action: DENY
+  rules:
+    - to: [{operation: {paths: ["/admin"]}}]
+---
+# In a namespace with both data plane labels, new pods get sidecars but pods
+# without one are in ambient, so the chip says pods may be ambient.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: {name: mixed-path-deny, namespace: e2e-dual-dataplane}
+spec:
+  selector: {matchLabels: {app: e2e-none}}
+  action: DENY
+  rules:
+    - to: [{operation: {paths: ["/admin"]}}]
+---
+# At ztunnel a DENY entry keeps its port and drops its path: it blocks the whole port.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: {name: deny-admin-port, namespace: shop}
+spec:
+  selector: {matchLabels: {app: e2e-none}}
+  action: DENY
+  rules:
+    - to: [{operation: {ports: ["8080"], paths: ["/admin"]}}]
+---
+# Separate entries are OR'd. ztunnel drops the path-only entry and keeps the
+# port one: 8080 is blocked, but /admin on any other port gets through.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: {name: deny-admin-or-port, namespace: shop}
+spec:
+  selector: {matchLabels: {app: e2e-none}}
+  action: DENY
+  rules:
+    - to: [{operation: {paths: ["/admin"]}}, {operation: {ports: ["9443"]}}]
+---
+# An ALLOW rule with L7 attributes never matches at ztunnel: this policy allows
+# nothing there, though another ALLOW policy on the same workloads still could.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: {name: allow-api-only, namespace: shop}
+spec:
+  selector: {matchLabels: {app: e2e-none}}
+  action: ALLOW
+  rules:
+    - to: [{operation: {paths: ["/api/*"]}}]
+---
+# Remote IP blocks come from X-Forwarded-For, which ztunnel never sees: L7.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: {name: deny-remote-ip, namespace: shop}
+spec:
+  selector: {matchLabels: {app: e2e-none}}
+  action: DENY
+  rules:
+    - from: [{source: {remoteIpBlocks: ["203.0.113.0/24"]}}]
+---
+# What a dry-run policy does at ztunnel depends on settings and versions the
+# page cannot read, so it only says the annotation is set.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: deny-admin-dry-run
+  namespace: shop
+  annotations: {istio.io/dry-run: "true"}
+spec:
+  selector: {matchLabels: {app: e2e-none}}
+  action: DENY
+  rules:
+    - to: [{operation: {paths: ["/admin"]}}]
+---
+# A rule with no conditions matches every request, so this DENY blocks
+# everything, as written and at ztunnel alike: losing the path changes nothing.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: {name: deny-all-and-admin, namespace: shop}
+spec:
+  selector: {matchLabels: {app: e2e-none}}
+  action: DENY
+  rules:
+    - {}
+    - to: [{operation: {paths: ["/admin"]}}]
+---
+# istiod never hands AUDIT or CUSTOM policies to ztunnel.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: {name: audit-from-legacy, namespace: shop}
+spec:
+  selector: {matchLabels: {app: e2e-none}}
+  action: AUDIT
+  rules:
+    - from: [{source: {namespaces: [legacy]}}]

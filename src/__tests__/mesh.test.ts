@@ -63,11 +63,14 @@ describe('namespaceMeshState', () => {
     expect(state.reason).toContain('istio-injection=enabled');
   });
 
-  it('keeps ambient ahead of istio.io/rev=default', () => {
+  // Injection ignores the ambient label and istio-cni leaves pods with a
+  // sidecar out of ambient, so new pods get a sidecar (#37).
+  it('reads a namespace with both data plane labels as sidecar while injection applies', () => {
     const state = namespaceMeshState(
       labelled({ 'istio.io/rev': 'default', 'istio.io/dataplane-mode': 'ambient' })
     );
-    expect(state).toMatchObject({ mode: 'ambient', revision: 'default' });
+    expect(state).toMatchObject({ mode: 'sidecar', revision: 'default' });
+    expect(state.reason).toContain('istio.io/dataplane-mode=ambient is ignored');
   });
 
   it('flags a pod without a proxy in an istio.io/rev=default namespace as needing a restart', () => {
@@ -185,6 +188,226 @@ describe('namespaceMeshState with the injector webhooks', () => {
     expect(state.mode).toBe('out-of-mesh');
     expect(state.reason).toContain('restart required?');
     expect(state.reason).toContain('sidecar injector not verified');
+  });
+
+  describe('with both data plane labels', () => {
+    const both = (extra: Record<string, string>) =>
+      labelled({ 'istio.io/dataplane-mode': 'ambient', ...extra });
+
+    it.each([
+      ['istio-injection=enabled', { 'istio-injection': 'enabled' }],
+      ['istio.io/rev=default', { 'istio.io/rev': 'default' }],
+    ])('is sidecar when an injector selects %s', (_label, extra) => {
+      const state = namespaceMeshState(both(extra), withDefaultTag);
+      expect(state.mode).toBe('sidecar');
+      expect(state.reason).toContain('ambient is ignored while sidecar injection applies');
+    });
+
+    // Nothing will inject, so ztunnel takes the pods as labelled.
+    it('is ambient when no injector selects the namespace', () => {
+      expect(namespaceMeshState(both({ 'istio.io/rev': 'default' }), withoutDefaultTag)).toEqual({
+        mode: 'ambient',
+        reason: 'namespace labelled istio.io/dataplane-mode=ambient',
+        revision: 'default',
+      });
+    });
+
+    it('is sidecar, marked unverified, when the injectors cannot be read', () => {
+      expect(namespaceMeshState(both({ 'istio-injection': 'enabled' }), unreadable)).toMatchObject({
+        mode: 'sidecar',
+        injectorUnverified: true,
+      });
+    });
+
+    it('is ambient when injection is switched off', () => {
+      expect(namespaceMeshState(both({ 'istio-injection': 'disabled' })).mode).toBe('ambient');
+    });
+
+    // Istio marks the pods it enrolled; the labels alone say the same with no
+    // ztunnel installed.
+    const enrolled = (annotations: Record<string, string> = {}) =>
+      asObj({
+        metadata: {
+          name: 'app',
+          namespace: 'apps',
+          annotations: { 'ambient.istio.io/redirection': 'enabled', ...annotations },
+        },
+        spec: { containers: [] },
+      });
+
+    it('does not claim ambient for a pod Istio has not enrolled', () => {
+      const state = podMeshState(
+        plainPod(),
+        both({ 'istio-injection': 'enabled' }),
+        withDefaultTag
+      );
+      expect(state.mode).toBe('out-of-mesh');
+      expect(state.reason).toContain('has not marked it enrolled in ambient');
+      expect(state.reason).not.toContain('so ztunnel captures it');
+    });
+
+    // istio-cni only leaves out pods that have a sidecar.
+    it('keeps a pod without a sidecar in ambient once enrolled', () => {
+      const state = podMeshState(
+        enrolled(),
+        both({ 'istio-injection': 'enabled' }),
+        withDefaultTag
+      );
+      expect(state.mode).toBe('ambient');
+      expect(state.reason).toContain('a restart would inject a sidecar');
+    });
+
+    // With the webhooks unread, the default tag may be gone: a restart then
+    // leaves the pod in ambient, so the hint cannot be a promise.
+    it('keeps the restart hint conditional when the injectors are unreadable', () => {
+      const state = podMeshState(enrolled(), both({ 'istio.io/rev': 'default' }), unreadable);
+      expect(state.mode).toBe('ambient');
+      expect(state.reason).not.toContain('a restart would inject');
+      expect(state.reason).toContain('only if a sidecar injector selects the namespace');
+    });
+
+    // Measured on kind: an opted-out pod is in ambient, and a restart changes nothing.
+    it('does not promise a sidecar on restart to a pod that opts out', () => {
+      const pod = enrolled({ 'sidecar.istio.io/inject': 'false' });
+      const state = podMeshState(pod, both({ 'istio-injection': 'enabled' }), withDefaultTag);
+      expect(state.mode).toBe('ambient');
+      expect(state.reason).toContain('opts out of injection');
+      expect(state.reason).not.toContain('restart');
+    });
+
+    it('reads a pod with a sidecar as sidecar', () => {
+      const pod = asObj({
+        metadata: { name: 'app', namespace: 'apps' },
+        spec: { containers: [{ name: 'istio-proxy' }] },
+      });
+      expect(podMeshState(pod, both({ 'istio-injection': 'enabled' })).mode).toBe('sidecar');
+    });
+  });
+
+  // Measured on kind: dataplane-mode=none keeps pods out of ambient, but the
+  // injector does not look at it, so new pods still get a sidecar.
+  describe('with dataplane-mode=none and an injection label', () => {
+    const noneInj = labelled({
+      'istio.io/dataplane-mode': 'none',
+      'istio-injection': 'enabled',
+    });
+
+    it('is sidecar while an injector selects the namespace', () => {
+      const state = namespaceMeshState(noneInj, withDefaultTag);
+      expect(state.mode).toBe('sidecar');
+      expect(state.reason).toContain('dataplane-mode=none only keeps pods out of ambient');
+    });
+
+    it('is out of mesh when nothing would inject', () => {
+      expect(namespaceMeshState(noneInj, withoutDefaultTag)).toEqual({
+        mode: 'out-of-mesh',
+        reason: 'namespace labelled istio.io/dataplane-mode=none',
+      });
+    });
+
+    it('asks for a restart of a pod that predates the label', () => {
+      const state = podMeshState(plainPod(), noneInj, withDefaultTag);
+      expect(state.mode).toBe('out-of-mesh');
+      expect(state.reason).toContain('restart required');
+    });
+  });
+
+  it('keeps dataplane-mode=none on its own out of the mesh', () => {
+    expect(namespaceMeshState(labelled({ 'istio.io/dataplane-mode': 'none' }))).toEqual({
+      mode: 'out-of-mesh',
+      reason: 'namespace labelled istio.io/dataplane-mode=none',
+    });
+  });
+
+  describe('pod-level cases around the namespace labels', () => {
+    it('takes a pod’s own ambient label', () => {
+      const pod = asObj({
+        metadata: {
+          name: 'app',
+          namespace: 'apps',
+          labels: { 'istio.io/dataplane-mode': 'ambient' },
+        },
+        spec: { containers: [] },
+      });
+      expect(podMeshState(pod, labelled({})).mode).toBe('ambient');
+    });
+
+    it('does not guess when the namespace cannot be read', () => {
+      expect(podMeshState(plainPod(), null).mode).toBe('unknown');
+    });
+
+    it('leaves an opted-out pod in a sidecar namespace out of the mesh', () => {
+      const pod = asObj({
+        metadata: {
+          name: 'app',
+          namespace: 'apps',
+          annotations: { 'sidecar.istio.io/inject': 'false' },
+        },
+        spec: { containers: [] },
+      });
+      const state = podMeshState(pod, labelled({ 'istio-injection': 'enabled' }), withDefaultTag);
+      expect(state).toMatchObject({ mode: 'out-of-mesh' });
+      expect(state.reason).toContain('injection disabled on the pod');
+    });
+
+    it('reads an injection opt-out given as a pod label too', () => {
+      const pod = asObj({
+        metadata: {
+          name: 'app',
+          namespace: 'apps',
+          labels: { 'sidecar.istio.io/inject': 'false' },
+        },
+        spec: { containers: [] },
+      });
+      const state = podMeshState(
+        pod,
+        labelled({ 'istio.io/dataplane-mode': 'ambient', 'istio-injection': 'enabled' }),
+        withDefaultTag
+      );
+      expect(state.reason).toContain('opts out of injection');
+    });
+  });
+
+  it('reads dataplane-mode=none with istio.io/rev=default as sidecar while injected', () => {
+    const state = namespaceMeshState(
+      labelled({ 'istio.io/dataplane-mode': 'none', 'istio.io/rev': 'default' }),
+      withDefaultTag
+    );
+    expect(state.mode).toBe('sidecar');
+  });
+
+  it('keeps dataplane-mode=none out of the mesh when injection is switched off', () => {
+    expect(
+      namespaceMeshState(
+        labelled({ 'istio.io/dataplane-mode': 'none', 'istio-injection': 'disabled' })
+      ).mode
+    ).toBe('out-of-mesh');
+  });
+
+  it('flags only a namespace with both labels as having ambient pods', () => {
+    expect(
+      namespaceMeshState(labelled({ 'istio-injection': 'enabled' }), withDefaultTag).ambientIgnored
+    ).toBeUndefined();
+    expect(
+      namespaceMeshState(
+        labelled({ 'istio.io/dataplane-mode': 'ambient', 'istio-injection': 'enabled' }),
+        unreadable
+      )
+    ).toMatchObject({ mode: 'sidecar', injectorUnverified: true, ambientIgnored: true });
+  });
+
+  // istio-cni cannot redirect a network namespace the pod does not own.
+  it.each([
+    ['an ambient namespace', { 'istio.io/dataplane-mode': 'ambient' }, {}],
+    ['its own ambient label', {}, { 'istio.io/dataplane-mode': 'ambient' }],
+  ])('leaves a host-network pod out of the mesh despite %s', (_label, nsLabels, podLabels) => {
+    const pod = asObj({
+      metadata: { name: 'app', namespace: 'apps', labels: podLabels },
+      spec: { hostNetwork: true, containers: [] },
+    });
+    const state = podMeshState(pod, labelled(nsLabels));
+    expect(state.mode).toBe('out-of-mesh');
+    expect(state.reason).toContain('host-network');
   });
 
   it('passes the injectors through to a workload’s pods', () => {

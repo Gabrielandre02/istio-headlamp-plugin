@@ -42,7 +42,8 @@ export interface PolicyList<P> {
 /** The root namespace's list, plus whether that namespace is really the root. */
 export interface RootPolicyList<P> extends PolicyList<P> {
   /**
-   * False when the mesh config could not be read, so the root namespace is
+   * False when the mesh config could not be read, or its revisions name
+   * different roots, so the root namespace is
    * a guess (the control-plane namespace) and the real one, which may hold
    * a STRICT policy, was never queried. Pass `state: 'loading'` while the
    * mesh config is still being read.

@@ -12,6 +12,7 @@ import {
   ruleSearchTerms,
   serviceEntryPortSummary,
   serviceEntryWarning,
+  ztunnelRules,
 } from '../lib/analyze';
 import {
   ENVOYFILTER_VERSIONS,
@@ -342,5 +343,198 @@ describe('rule search', () => {
 
   it('matches everything when the filter is empty', () => {
     expect(ruleMatches({}, '')).toBe(true);
+  });
+});
+
+// istiod keeps an allowlist of what ztunnel enforces; everything else is HTTP (#37).
+describe('L7 classification follows what istiod gives ztunnel', () => {
+  it.each([
+    ['remoteIpBlocks', { from: [{ source: { remoteIpBlocks: ['1.2.3.4'] } }] }],
+    ['notRemoteIpBlocks', { from: [{ source: { notRemoteIpBlocks: ['1.2.3.4'] } }] }],
+  ])('treats %s as L7: it comes from X-Forwarded-For', (field, rule) => {
+    expect(l7Requirements([rule])).toEqual([
+      `rules[0].from[0].source.${field} (client IP from X-Forwarded-For)`,
+    ]);
+  });
+
+  it('treats the remote.ip condition as L7', () => {
+    expect(l7Requirements([{ when: [{ key: 'remote.ip', values: ['1.2.3.4'] }] }])).toEqual([
+      'rules[0].when[0].key = remote.ip',
+    ]);
+  });
+
+  it('treats an attribute it does not know as L7 rather than L4', () => {
+    expect(
+      l7Requirements([{ when: [{ key: 'source.labels[app]', values: ['x'] }] } as any])
+    ).toEqual(['rules[0].when[0].key = source.labels[app]']);
+  });
+
+  it.each([
+    'source.ip',
+    'source.namespace',
+    'source.principal',
+    'destination.ip',
+    'destination.port',
+  ])('keeps the %s condition L4', key => {
+    expect(l7Requirements([{ when: [{ key, values: ['x'] }] }])).toEqual([]);
+  });
+
+  it('keeps service accounts L4', () => {
+    expect(l7Requirements([{ from: [{ source: { serviceAccounts: ['shop/reviews'] } }] }])).toEqual(
+      []
+    );
+  });
+});
+
+describe('ztunnelRules', () => {
+  const paths = { to: [{ operation: { paths: ['/admin'] } }] };
+
+  it('drops an ALLOW rule with HTTP attributes entirely', () => {
+    expect(ztunnelRules('ALLOW', [paths])).toMatchObject([
+      { index: 0, http: true, matches: false },
+    ]);
+    expect(ztunnelRules(undefined, [paths])[0].matches).toBe(false);
+  });
+
+  it('keeps a DENY rule that still has an L4 part in every clause', () => {
+    const rule = {
+      to: [{ operation: { ports: ['8080'], paths: ['/admin'] } }],
+      from: [{ source: { namespaces: ['shop'] } }],
+    };
+    expect(ztunnelRules('DENY', [rule])).toMatchObject([{ index: 0, http: true, matches: true }]);
+  });
+
+  it('voids a DENY rule when one clause keeps nothing', () => {
+    const rule = {
+      to: [{ operation: { paths: ['/admin'] } }],
+      from: [{ source: { namespaces: ['shop'] } }],
+    };
+    expect(ztunnelRules('DENY', [rule])[0].matches).toBe(false);
+  });
+
+  it('keeps a clause when any of its entries has an L4 part', () => {
+    const rule = { to: [{ operation: { paths: ['/admin'] } }, { operation: { ports: ['9090'] } }] };
+    expect(ztunnelRules('DENY', [rule])[0].matches).toBe(true);
+  });
+
+  it('reads an empty rule as matching everything', () => {
+    expect(ztunnelRules('DENY', [{}])).toMatchObject([
+      { index: 0, http: false, matches: true, matchesAll: true },
+    ]);
+  });
+
+  // Matching at ztunnel is not matching everything: a port clause still narrows it.
+  it('does not read a rule with any clause as matching everything', () => {
+    expect(ztunnelRules('DENY', [{ to: [{ operation: { ports: ['8080'] } }] }])[0]).toMatchObject({
+      matches: true,
+      matchesAll: false,
+    });
+    expect(
+      ztunnelRules('ALLOW', [{ when: [{ key: 'source.ip', values: ['10.0.0.1'] }] }])[0]
+    ).toMatchObject({ matchesAll: false });
+  });
+
+  it('needs values on an L4 condition for it to match', () => {
+    expect(ztunnelRules('DENY', [{ when: [{ key: 'source.ip' }] }])[0].matches).toBe(false);
+    expect(
+      ztunnelRules('DENY', [{ when: [{ key: 'source.ip', notValues: ['1.1.1.1'] }] }])[0].matches
+    ).toBe(true);
+  });
+});
+
+describe('L7 classification of incomplete entries', () => {
+  it('reads entries with no operation, source or key as nothing', () => {
+    expect(l7Requirements([{ to: [{}], from: [{}], when: [{ values: ['x'] }] }] as any)).toEqual(
+      []
+    );
+  });
+
+  it('flags a source field it does not know as L7, without a note', () => {
+    expect(l7Requirements([{ from: [{ source: { futureField: ['x'] } }] }] as any)).toEqual([
+      'rules[0].from[0].source.futureField',
+    ]);
+  });
+
+  it('ignores empty lists', () => {
+    expect(
+      l7Requirements([
+        { to: [{ operation: { paths: [] } }], from: [{ source: { remoteIpBlocks: [] } }] },
+      ])
+    ).toEqual([]);
+  });
+});
+
+describe('ztunnelRules for incomplete entries', () => {
+  it('cannot match a clause whose entries carry nothing', () => {
+    expect(ztunnelRules('DENY', [{ to: [{}] }] as any)[0].matches).toBe(false);
+    expect(ztunnelRules('DENY', [{ from: [{}] }] as any)[0].matches).toBe(false);
+    expect(ztunnelRules('DENY', [{ when: [{ values: ['x'] }] }] as any)[0].matches).toBe(false);
+  });
+
+  it('keeps the rule order in its indexes', () => {
+    const rules = [{}, { to: [{ operation: { paths: ['/a'] } }] }, {}];
+    expect(ztunnelRules('DENY', rules).map(r => r.index)).toEqual([0, 1, 2]);
+  });
+
+  it('returns nothing for a policy without rules', () => {
+    expect(ztunnelRules('DENY', undefined)).toEqual([]);
+  });
+});
+
+// An entry keeps only its L4 attributes at ztunnel; entries in a clause are OR'd.
+describe('ztunnelRules per entry (measured on two ports)', () => {
+  it('broadens an entry that mixes a port and a path: all of 8080 is blocked', () => {
+    expect(
+      ztunnelRules('DENY', [{ to: [{ operation: { ports: ['8080'], paths: ['/admin'] } }] }])[0]
+    ).toMatchObject({ matches: true, broadens: true, drops: false });
+  });
+
+  it('drops a path-only entry beside a port entry: /admin on 9090 gets through', () => {
+    const rule = { to: [{ operation: { paths: ['/admin'] } }, { operation: { ports: ['8080'] } }] };
+    expect(ztunnelRules('DENY', [rule])[0]).toMatchObject({
+      matches: true,
+      broadens: false,
+      drops: true,
+    });
+  });
+
+  it('can do both in one rule', () => {
+    const rule = {
+      to: [{ operation: { ports: ['8080'], paths: ['/admin'] } }, { operation: { paths: ['/x'] } }],
+    };
+    expect(ztunnelRules('DENY', [rule])[0]).toMatchObject({ broadens: true, drops: true });
+  });
+
+  it('applies the same to from entries', () => {
+    const rule = {
+      from: [
+        { source: { namespaces: ['shop'], requestPrincipals: ['*'] } },
+        { source: { remoteIpBlocks: ['10.0.0.0/8'] } },
+      ],
+    };
+    expect(ztunnelRules('DENY', [rule])[0]).toMatchObject({
+      matches: true,
+      broadens: true,
+      drops: true,
+    });
+  });
+
+  it('reports neither for a rule that cannot match', () => {
+    expect(ztunnelRules('DENY', [{ to: [{ operation: { paths: ['/admin'] } }] }])[0]).toMatchObject(
+      {
+        matches: false,
+        broadens: false,
+        drops: false,
+      }
+    );
+  });
+
+  it('reports neither in an ALLOW policy, where the rule is removed whole', () => {
+    const rule = { to: [{ operation: { paths: ['/admin'] } }, { operation: { ports: ['8080'] } }] };
+    expect(ztunnelRules('ALLOW', [rule])[0]).toMatchObject({
+      matches: false,
+      broadens: false,
+      drops: false,
+    });
   });
 });

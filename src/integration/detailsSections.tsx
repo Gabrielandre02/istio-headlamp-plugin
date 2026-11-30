@@ -187,7 +187,7 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
   const unreadableGap = unknown
     ? 'waypoint not known (namespace not readable)'
     : rootUnconfirmed
-    ? 'mesh root namespace not confirmed (mesh config not readable)'
+    ? 'mesh root namespace not confirmed (mesh config not readable, or its revisions disagree)'
     : undefined;
   // A mesh-wide policy lives in the root namespace, which is not known until
   // the mesh config is read: until then the row is loading, not "none".
@@ -343,7 +343,8 @@ function MtlsValue({
     if (mtls.unreadable === 'root-namespace') {
       return (
         <Typography variant="body2" color="text.secondary">
-          unknown — mesh root namespace not confirmed (mesh config not readable)
+          unknown — mesh root namespace not confirmed (mesh config not readable, or its revisions
+          disagree)
         </Typography>
       );
     }

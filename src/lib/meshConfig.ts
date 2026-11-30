@@ -5,6 +5,7 @@ import { useControlPlaneNamespace } from './controlPlane';
 import {
   MeshDefaultConfig,
   meshRootNamespace,
+  meshRootsAgree,
   parseMeshConfig,
   pickMeshConfigMap,
 } from './meshConfigParse';
@@ -37,8 +38,9 @@ export interface MeshConfigResult {
   error: unknown;
   /**
    * The root namespace is known rather than guessed: the istiod lookup
-   * answered (a 500 is no better than a 403) and the control-plane
-   * namespace's ConfigMaps were listed. Otherwise
+   * answered (a 500 is no better than a 403), the control-plane
+   * namespace's ConfigMaps were listed, and the mesh configs there (one per
+   * revision) all parse and name the same root. Otherwise
    * `rootNamespace` is the control-plane namespace by default, and a mesh
    * config elsewhere would go unseen.
    */
@@ -78,7 +80,8 @@ export function useMeshConfig(): MeshConfigResult {
       sourceName: candidate?.metadata.name,
       loading: false,
       error,
-      rootVerified,
+      // Per-revision mesh configs that disagree on the root leave it open.
+      rootVerified: rootVerified && meshRootsAgree(configMaps as any[], namespace),
     };
   }, [namespace, namespaceLoading, configMaps, error, rootVerified]);
 }
