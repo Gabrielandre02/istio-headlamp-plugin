@@ -2,6 +2,7 @@ import {
   collectDestinationHosts,
   loadBalancerName,
   serviceEntryPortSummary,
+  serviceEntrySelector,
   serviceEntryWarning,
 } from '../lib/analyze';
 import { ENVOYFILTER_VERSIONS, NETWORKING_VERSIONS, PROXYCONFIG_VERSIONS } from './apiVersions';
@@ -9,6 +10,7 @@ import { IstioObject } from './base';
 import {
   HTTPRoute,
   L4Route,
+  NetworkingWorkloadSelector,
   Port,
   Server,
   ServiceEntryEndpoint,
@@ -108,7 +110,8 @@ export interface ServiceEntrySpec {
   location?: 'MESH_EXTERNAL' | 'MESH_INTERNAL' | string;
   resolution?: 'NONE' | 'STATIC' | 'DNS' | 'DNS_ROUND_ROBIN' | string;
   endpoints?: ServiceEntryEndpoint[];
-  workloadSelector?: WorkloadSelector;
+  /** Picks the entry's endpoints; it does not say which workloads see the entry. */
+  workloadSelector?: NetworkingWorkloadSelector;
   exportTo?: string[];
   subjectAltNames?: string[];
 }
@@ -139,10 +142,15 @@ export class ServiceEntry extends IstioObject<ServiceEntrySpec> {
   get configWarning(): string | undefined {
     return serviceEntryWarning(this.spec);
   }
+
+  /** Whether the backends come from a workloadSelector, and which ones. */
+  get backendSelector(): 'none' | 'everything' | 'labels' {
+    return serviceEntrySelector(this.spec);
+  }
 }
 
 export interface SidecarSpec {
-  workloadSelector?: WorkloadSelector;
+  workloadSelector?: NetworkingWorkloadSelector;
   ingress?: Array<Record<string, unknown>>;
   egress?: Array<{ port?: Port; bind?: string; captureMode?: string; hosts?: string[] }>;
   outboundTrafficPolicy?: { mode?: string; egressProxy?: Record<string, unknown> };
@@ -204,7 +212,7 @@ export class ProxyConfig extends IstioObject<ProxyConfigSpec> {
 }
 
 export interface EnvoyFilterSpec {
-  workloadSelector?: { labels?: Record<string, string> };
+  workloadSelector?: NetworkingWorkloadSelector;
   configPatches?: Array<{
     applyTo?: string;
     match?: Record<string, unknown>;

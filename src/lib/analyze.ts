@@ -7,7 +7,12 @@
  * most worth testing directly against real cluster output.
  */
 
-import { AuthorizationRule, PolicyTargetReference, WorkloadSelector } from '../resources/types';
+import {
+  AuthorizationRule,
+  NetworkingWorkloadSelector,
+  PolicyTargetReference,
+  WorkloadSelector,
+} from '../resources/types';
 
 /* ----------------------------------- attachment ----------------------------------- */
 
@@ -27,13 +32,46 @@ export function normaliseTargetRefs(spec: Attachable | undefined): PolicyTargetR
 export type AttachmentKind = 'targetRef' | 'selector' | 'namespace';
 
 /**
+ * Kinds whose `workloadSelector` is the networking API's plain `labels` map
+ * rather than `selector.matchLabels`. ServiceEntry has one too, but it picks
+ * the entry's endpoints, not the workloads the entry applies to.
+ */
+const LABELS_SELECTOR_KINDS = new Set(['Sidecar', 'EnvoyFilter']);
+
+export interface Selectable {
+  selector?: WorkloadSelector;
+  workloadSelector?: NetworkingWorkloadSelector;
+}
+
+/**
+ * The labels a resource of this kind selects the workloads it applies to by,
+ * for the kinds whose "Applies to" is shown. DestinationRule
+ * (`workloadSelector.matchLabels`) and the Istio Gateway (`selector`, a plain
+ * label map) hide it and are not read here, so they come back with none.
+ */
+export function selectorLabelsOf(
+  kind: string | undefined,
+  spec: Selectable | undefined
+): Record<string, string> | undefined {
+  return kind && LABELS_SELECTOR_KINDS.has(kind)
+    ? spec?.workloadSelector?.labels
+    : spec?.selector?.matchLabels;
+}
+
+/**
  * How a resource picks the workloads it applies to. Ambient-era resources use
  * targetRefs; sidecar-era ones use a label selector; neither means the whole
  * namespace (or the whole mesh, in the root namespace).
  */
-export function attachmentKind(spec: Attachable | undefined): AttachmentKind {
+export function attachmentKind(
+  spec: Attachable | undefined,
+  /**
+   * The labels the resource selects by, from {@link selectorLabelsOf}.
+   * Required, so a kind with no selector cannot fall back to the other shape.
+   */
+  labels: Record<string, string> | undefined
+): AttachmentKind {
   if (normaliseTargetRefs(spec).length > 0) return 'targetRef';
-  const labels = spec?.selector?.matchLabels;
   if (labels && Object.keys(labels).length > 0) return 'selector';
   return 'namespace';
 }
@@ -338,7 +376,7 @@ export interface ServiceEntryLike {
   resolution?: string;
   endpoints?: unknown[];
   /** Selects Pods or WorkloadEntries in place of inline endpoints. */
-  workloadSelector?: WorkloadSelector;
+  workloadSelector?: NetworkingWorkloadSelector;
 }
 
 /** `443/TLS (https)` style summaries for the list and header views. */
@@ -349,20 +387,39 @@ export function serviceEntryPortSummary(spec: ServiceEntryLike | undefined): str
 }
 
 /**
- * Combinations that are accepted by the API server but route nothing. Istio
- * does not reject or warn about these, which is why they belong on the page.
+ * What an entry's workloadSelector picks as its backends: nothing when it has
+ * none, every eligible Pod and WorkloadEntry in the namespace when it has no
+ * labels (measured on Istio 1.30.1, which also warns about it), or those it
+ * matches. With resolution NONE the selector is ignored either way.
+ */
+export function serviceEntrySelector(
+  spec: ServiceEntryLike | undefined
+): 'none' | 'everything' | 'labels' {
+  if (!spec?.workloadSelector) return 'none';
+  return Object.keys(spec.workloadSelector.labels ?? {}).length > 0 ? 'labels' : 'everything';
+}
+
+/**
+ * Combinations that are accepted by the API server but route nothing, or
+ * route somewhere unexpected. Istio does not reject these, which is why they
+ * belong on the page.
  */
 export function serviceEntryWarning(spec: ServiceEntryLike | undefined): string | undefined {
   if (!spec?.hosts || spec.hosts.length === 0) {
     return 'No hosts defined; this entry matches nothing.';
   }
+  const selector = serviceEntrySelector(spec);
+  // NONE, the default, sends traffic to the original destination and leaves
+  // the selector unused, so only the other resolutions get its backends.
+  if (selector === 'everything' && (spec.resolution ?? 'NONE') !== 'NONE') {
+    return 'workloadSelector has no labels, so it filters nothing: every eligible Pod and WorkloadEntry in the namespace can become an endpoint.';
+  }
   // workloadSelector is the other half of STATIC: it picks up Pods and
   // WorkloadEntries by label instead of listing addresses inline. Warning on it
   // flagged a perfectly ordinary VM-onboarding config as broken.
-  const hasSelector = Object.keys(spec.workloadSelector?.matchLabels ?? {}).length > 0;
   if (
     spec.resolution === 'STATIC' &&
-    !hasSelector &&
+    selector === 'none' &&
     (!spec.endpoints || spec.endpoints.length === 0)
   ) {
     return 'resolution is STATIC with neither endpoints nor a workloadSelector; traffic will not be routed.';

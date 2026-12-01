@@ -7,8 +7,22 @@
  * unknown parts still show up through the generic spec renderer.
  */
 
+/**
+ * `istio.type.v1beta1.WorkloadSelector`: the selector of the security,
+ * telemetry and extension APIs, of ProxyConfig, and of DestinationRule's
+ * `workloadSelector`.
+ */
 export interface WorkloadSelector {
   matchLabels?: Record<string, string>;
+}
+
+/**
+ * The `workloadSelector` of Sidecar, ServiceEntry and EnvoyFilter, which the
+ * networking API defines on its own: a plain `labels` map, not `matchLabels`.
+ * @see https://istio.io/latest/docs/reference/config/networking/sidecar/#WorkloadSelector
+ */
+export interface NetworkingWorkloadSelector {
+  labels?: Record<string, string>;
 }
 
 /** Gateway-API style target reference, used by ambient-era policy attachment. */

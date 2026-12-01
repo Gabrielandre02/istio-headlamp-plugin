@@ -1,5 +1,10 @@
 import { KubeObject, KubeObjectInterface } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
-import { AttachmentKind, attachmentKind, normaliseTargetRefs } from '../lib/analyze';
+import {
+  AttachmentKind,
+  attachmentKind,
+  normaliseTargetRefs,
+  selectorLabelsOf,
+} from '../lib/analyze';
 import { PolicyTargetReference, WorkloadSelector } from './types';
 
 export { describeExportTo } from '../lib/analyze';
@@ -78,8 +83,12 @@ export class IstioObject<S extends Record<string, any> = Record<string, any>> ex
     return normaliseTargetRefs(this.spec);
   }
 
+  /**
+   * The labels this resource selects workloads by, whose field depends on the
+   * kind. The kind comes from the class, which every Istio resource sets.
+   */
   get selectorLabels(): Record<string, string> | undefined {
-    return this.spec.selector?.matchLabels;
+    return selectorLabelsOf((this.constructor as { kind?: string }).kind, this.spec);
   }
 
   /**
@@ -88,6 +97,6 @@ export class IstioObject<S extends Record<string, any> = Record<string, any>> ex
    * means "the whole namespace" (or the whole mesh, in the root namespace).
    */
   get attachmentKind(): AttachmentKind {
-    return attachmentKind(this.spec);
+    return attachmentKind(this.spec, this.selectorLabels);
   }
 }

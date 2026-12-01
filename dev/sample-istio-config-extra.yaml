@@ -42,6 +42,30 @@ spec:
     periodSeconds: 10
     httpGet: {path: /healthz, port: 8080}
 ---
+# Selects with workloadSelector.labels. shop is in ambient mode, where Sidecar
+# resources do nothing, and */* is the default egress anyway.
+apiVersion: networking.istio.io/v1
+kind: Sidecar
+metadata: {name: reviews-egress, namespace: shop}
+spec:
+  workloadSelector:
+    labels: {app: reviews}
+  egress:
+    - hosts: ["*/*"]
+---
+# The VMs above as a service: STATIC with no endpoints listed, picked up by
+# workloadSelector.labels (not matchLabels) from the WorkloadEntry.
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata: {name: billing-vms, namespace: shop}
+spec:
+  hosts: [billing.vm.internal]
+  location: MESH_INTERNAL
+  ports: [{number: 8080, name: http, protocol: HTTP}]
+  resolution: STATIC
+  workloadSelector:
+    labels: {app: billing}
+---
 apiVersion: networking.istio.io/v1beta1
 kind: ProxyConfig
 metadata: {name: shop-proxy, namespace: shop}

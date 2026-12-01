@@ -65,7 +65,9 @@ export function serviceEntrySections(se: ServiceEntry): ReactNode[] {
 
     <SectionBox key="endpoints" title={`Endpoints (${se.spec.endpoints?.length ?? 0})`}>
       <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-        {se.resolution === 'STATIC'
+        {se.resolution === 'STATIC' && se.backendSelector !== 'none'
+          ? 'resolution is STATIC with a workloadSelector, so the backends are the workloads it selects, not endpoints listed here.'
+          : se.resolution === 'STATIC'
           ? 'resolution is STATIC, so these endpoints are the only backends.'
           : se.resolution === 'NONE'
           ? 'resolution is NONE, so the original destination IP is used and endpoints are ignored.'
@@ -97,7 +99,7 @@ export function serviceEntrySections(se: ServiceEntry): ReactNode[] {
           Endpoints are discovered from in-mesh workloads matching these labels instead of the
           static list.
         </Typography>
-        <LabelPairs labels={se.spec.workloadSelector.matchLabels} />
+        <LabelPairs labels={se.spec.workloadSelector.labels} />
       </SectionBox>
     ) : null,
 

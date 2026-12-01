@@ -10,7 +10,10 @@ import {
   normaliseTargetRefs,
   ruleMatches,
   ruleSearchTerms,
+  Selectable,
+  selectorLabelsOf,
   serviceEntryPortSummary,
+  serviceEntrySelector,
   serviceEntryWarning,
   ztunnelRules,
 } from '../lib/analyze';
@@ -91,21 +94,59 @@ describe('AuthorizationPolicy L4/L7 classification', () => {
 describe('attachment', () => {
   it('reads targetRefs on an ambient-style policy', () => {
     const s = spec(authorizationPolicies, 'reviews-read-only');
-    expect(attachmentKind(s)).toBe('targetRef');
+    expect(attachmentKind(s, s.selector?.matchLabels)).toBe('targetRef');
     expect(normaliseTargetRefs(s)[0]).toMatchObject({ kind: 'Service', name: 'reviews' });
   });
 
   it('reports namespace scope when neither selector nor targetRef is set', () => {
-    expect(attachmentKind(spec(authorizationPolicies, 'shop-l4'))).toBe('namespace');
-    expect(attachmentKind(spec(peerAuthentications, 'default'))).toBe('namespace');
+    const l4 = spec(authorizationPolicies, 'shop-l4');
+    const pa = spec(peerAuthentications, 'default');
+    expect(attachmentKind(l4, l4.selector?.matchLabels)).toBe('namespace');
+    expect(attachmentKind(pa, pa.selector?.matchLabels)).toBe('namespace');
   });
 
   it('reports selector scope for a label selector', () => {
-    expect(attachmentKind({ selector: { matchLabels: { app: 'reviews' } } })).toBe('selector');
+    expect(attachmentKind({}, { app: 'reviews' })).toBe('selector');
   });
 
   it('treats an empty selector as namespace-wide, not selector-based', () => {
-    expect(attachmentKind({ selector: { matchLabels: {} } })).toBe('namespace');
+    expect(attachmentKind({}, {})).toBe('namespace');
+  });
+
+  // A Sidecar with no workloadSelector passes undefined; a stray
+  // selector.matchLabels must not stand in for it.
+  it('does not fall back to selector.matchLabels when given no labels', () => {
+    expect(attachmentKind({ selector: { matchLabels: { app: 'x' } } }, undefined)).toBe(
+      'namespace'
+    );
+  });
+
+  // Which field holds the selector depends on the kind; the resource classes
+  // read it through here, so this is where the shapes are tested.
+  it.each([
+    ['AuthorizationPolicy', { selector: { matchLabels: { app: 'x' } } }, { app: 'x' }],
+    ['PeerAuthentication', { selector: { matchLabels: { app: 'x' } } }, { app: 'x' }],
+    ['Sidecar', { workloadSelector: { labels: { app: 'x' } } }, { app: 'x' }],
+    ['EnvoyFilter', { workloadSelector: { labels: { app: 'x' } } }, { app: 'x' }],
+    // The other shape is ignored, so a stray field cannot pass for a selector.
+    ['Sidecar', { selector: { matchLabels: { app: 'x' } } }, undefined],
+    ['EnvoyFilter', { selector: { matchLabels: { app: 'x' } } }, undefined],
+    ['AuthorizationPolicy', { workloadSelector: { labels: { app: 'x' } } }, undefined],
+    // ServiceEntry's selector picks endpoints, not the workloads it applies to.
+    ['ServiceEntry', { workloadSelector: { labels: { app: 'x' } } }, undefined],
+    [undefined, { selector: { matchLabels: { app: 'x' } } }, { app: 'x' }],
+    // Not read: both hide Applies to, and their selectors are other shapes.
+    ['DestinationRule', { workloadSelector: { matchLabels: { app: 'x' } } }, undefined],
+    ['Gateway', { selector: { istio: 'ingressgateway' } }, undefined],
+  ])('picks the selector labels of a %s by its kind', (kind, spec, labels) => {
+    // The base class hands every kind's spec over, whatever its shape.
+    expect(selectorLabelsOf(kind, spec as Selectable)).toEqual(labels);
+  });
+
+  it('lets targetRefs win over labels given for another shape', () => {
+    expect(attachmentKind({ targetRefs: [{ kind: 'Gateway', name: 'gw' }] }, { app: 'x' })).toBe(
+      'targetRef'
+    );
   });
 
   it('collapses a singular targetRef into the list form', () => {
@@ -142,20 +183,60 @@ describe('ServiceEntry', () => {
         hosts: ['vm.internal'],
         ports: [{ number: 8080, protocol: 'HTTP' }],
         resolution: 'STATIC',
-        workloadSelector: { matchLabels: { app: 'legacy-vm' } },
+        workloadSelector: { labels: { app: 'legacy-vm' } },
       })
     ).toBeUndefined();
   });
 
-  it('still flags STATIC with an empty workloadSelector', () => {
-    expect(
-      serviceEntryWarning({
+  // The ServiceEntry reference says workloadSelector applies only to
+  // MESH_INTERNAL, but on Istio 1.30.1 a sidecar got the selected WorkloadEntry
+  // as an endpoint for MESH_EXTERNAL too, as for the unset location above, so
+  // the entry does route and must not be flagged.
+  it.each(['MESH_INTERNAL', 'MESH_EXTERNAL'])(
+    'accepts a STATIC selector with location %s',
+    location => {
+      // A whole ServiceEntry spec; the warning reads only some of it.
+      const spec = {
         hosts: ['vm.internal'],
         ports: [{ number: 8080, protocol: 'HTTP' }],
         resolution: 'STATIC',
-        workloadSelector: { matchLabels: {} },
-      })
-    ).toContain('neither endpoints nor a workloadSelector');
+        location,
+        workloadSelector: { labels: { app: 'legacy-vm' } },
+      };
+      expect(serviceEntryWarning(spec)).toBeUndefined();
+    }
+  );
+
+  // A selector with no labels is not "no selector": on Istio 1.30.1 a STATIC or
+  // DNS entry got every Pod with an IP and every WorkloadEntry in its namespace
+  // as endpoints, and the API server warned "will be applied to all services
+  // in namespace". With NONE, the default, the sidecar got an ORIGINAL_DST
+  // cluster with no endpoints, so the selector does nothing there.
+  it.each([{ labels: {} }, {}])(
+    'flags a workloadSelector with no labels (%j) unless resolution is NONE',
+    workloadSelector => {
+      const entry = (resolution?: string) =>
+        serviceEntryWarning({
+          hosts: ['vm.internal'],
+          ports: [{ number: 8080, protocol: 'HTTP' }],
+          resolution,
+          workloadSelector,
+        });
+      expect(entry('STATIC')).toContain('it filters nothing');
+      expect(entry('DNS')).toContain('it filters nothing');
+      expect(entry('NONE')).toBeUndefined();
+      expect(entry(undefined)).toBeUndefined();
+    }
+  );
+
+  it.each([
+    [undefined, 'none'],
+    [{}, 'none'],
+    [{ workloadSelector: {} }, 'everything'],
+    [{ workloadSelector: { labels: {} } }, 'everything'],
+    [{ workloadSelector: { labels: { app: 'billing' } } }, 'labels'],
+  ])('reads the backend selector of %j as %s', (spec, selector) => {
+    expect(serviceEntrySelector(spec)).toBe(selector);
   });
 
   it('flags a missing host list', () => {

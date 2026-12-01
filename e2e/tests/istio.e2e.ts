@@ -199,6 +199,58 @@ test('a targetRef chip opens the Service within Headlamp', async ({ page }) => {
   expect(await page.evaluate(() => (window as { spaMarker?: boolean }).spaMarker)).toBe(true);
 });
 
+// Sidecar and EnvoyFilter select with workloadSelector.labels; reading
+// matchLabels missed it and showed the whole namespace.
+test('an EnvoyFilter applies to the workloads its labels select', async ({ page }) => {
+  await go(page, '/istio/envoyfilters/shop/add-response-header');
+  // The Full spec tree shows the same label, so look inside the Applies to box.
+  const appliesTo = page.getByText('Workloads in shop matching:').locator('xpath=..');
+  await expect(appliesTo.getByText('app=reviews')).toBeVisible();
+  await expect(page.getByText('All workloads in namespace')).toHaveCount(0);
+});
+
+test('a Sidecar applies to the workloads its labels select', async ({ page }) => {
+  await go(page, '/istio/sidecars/shop/reviews-egress');
+  const appliesTo = page.getByText('Workloads in shop matching:').locator('xpath=..');
+  await expect(appliesTo.getByText('app=reviews')).toBeVisible();
+});
+
+test('a Sidecar without a selector applies to its whole namespace', async ({ page }) => {
+  await go(page, '/istio/sidecars/legacy/restrict-egress');
+  await expect(page.getByText('All workloads in namespace legacy')).toBeVisible();
+});
+
+// The kinds that keep selector.matchLabels read it through the same getter.
+test('an AuthorizationPolicy applies to the workloads it selects', async ({ page }) => {
+  await go(page, '/istio/authorizationpolicies/shop/block-legacy-paths');
+  const appliesTo = page.getByText('Workloads in shop matching:').locator('xpath=..');
+  await expect(appliesTo.getByText('app=reviews')).toBeVisible();
+});
+
+test('a WasmPlugin applies to the workloads it selects', async ({ page }) => {
+  await go(page, '/istio/wasmplugins/shop/rate-limit');
+  const appliesTo = page.getByText('Workloads in shop matching:').locator('xpath=..');
+  await expect(appliesTo.getByText('app=reviews')).toBeVisible();
+});
+
+test('a ServiceEntry shows its workload selector and no STATIC warning', async ({ page }) => {
+  await go(page, '/istio/serviceentries/shop/billing-vms');
+  const selector = page
+    .getByText('Endpoints are discovered from in-mesh workloads matching these labels')
+    .locator('xpath=..');
+  await expect(selector.getByText('app=billing')).toBeVisible();
+  await expect(page.getByText('This ServiceEntry may not do what you expect')).toHaveCount(0);
+  // The endpoint list is empty because the selector supplies the backends.
+  await expect(page.getByText('the backends are the workloads it selects')).toBeVisible();
+  await expect(page.getByText('these endpoints are the only backends')).toHaveCount(0);
+});
+
+test('a STATIC ServiceEntry without endpoints or a selector is flagged', async ({ page }) => {
+  await go(page, '/istio/serviceentries/shop/broken-static');
+  await expect(page.getByText('This ServiceEntry may not do what you expect')).toBeVisible();
+  await expect(page.getByText('these endpoints are the only backends')).toBeVisible();
+});
+
 test('the waypoints page lists the shop waypoint', async ({ page }) => {
   await go(page, '/istio/waypoints');
   await expect(page.getByRole('link', { name: 'shop-waypoint' }).first()).toBeVisible();
