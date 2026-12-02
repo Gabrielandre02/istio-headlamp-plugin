@@ -167,6 +167,7 @@ function registerResource(def: IstioResourceDef, parent: string) {
         headerInfo={def.headerInfo}
         sections={def.sections}
         hideAppliesTo={def.hideAppliesTo}
+        appliesToNote={def.appliesToNote}
       />
     ),
   });

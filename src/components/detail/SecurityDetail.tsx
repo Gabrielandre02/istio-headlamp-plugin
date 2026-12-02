@@ -2,11 +2,14 @@ import { Icon } from '@iconify/react';
 import { Link, SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Box, Chip, IconButton, InputAdornment, TextField, Typography } from '@mui/material';
 import { ReactNode, useState } from 'react';
-import { ruleMatches } from '../../lib/analyze';
+import { listState } from '../../lib/access';
+import { attachmentKind, normaliseTargetRefs, ruleMatches } from '../../lib/analyze';
 import { useL7Coverage } from '../../lib/l7coverage';
 import { ambientPodsNote, enforcementLabel, sidecarSummary } from '../../lib/l7label';
 import { WAYPOINT_FOR } from '../../lib/labels';
-import { peerAuthenticationScope } from '../../lib/peerAuthScope';
+import { useMeshConfig } from '../../lib/meshConfig';
+import { peerAuthenticationScope, peerAuthPrecedence } from '../../lib/peerAuthScope';
+import { appliesToScope, knownRoot, MeshRoot, meshRoot } from '../../lib/policyScope';
 import {
   AuthorizationPolicy,
   AuthorizationPolicySpec,
@@ -62,6 +65,46 @@ function L7Check({ policy }: { policy: AuthorizationPolicy }) {
           would decide. In ambient mode it depends on the Istio version and settings: by default
           istiod does not hand dry-run policies to ztunnel, and with that feature on, ztunnel before
           1.29 may enforce them. Check those before relying on this policy either way.
+        </Typography>
+      </ConfigWarning>
+    );
+  }
+
+  if (coverage.state === 'selected') {
+    const enforced = coverage.envoyPods + coverage.ambientPods > 0;
+    return (
+      <ConfigWarning
+        severity={coverage.ambientPods || !enforced ? 'warning' : 'info'}
+        title="Mesh-wide selector: observed data planes"
+      >
+        <Typography variant="body2">
+          {!enforced
+            ? 'No currently matching Pod enforces this policy.'
+            : coverage.envoyPods === 0
+            ? `The currently matching Pods include ${coverage.ambientPods} in ambient mode and none with Envoy.`
+            : `The currently matching Pods include ${coverage.envoyPods} with Envoy${
+                coverage.ambientPods > 0 ? ` and ${coverage.ambientPods} in ambient mode` : ''
+              }. Envoy enforces this policy's L7 rules on its Pods.`}
+        </Typography>
+        {coverage.outsidePods > 0 && (
+          <Typography variant="body2" sx={{ mt: 1 }}>
+            {coverage.outsidePods} matching Pods are outside the mesh, so this policy does not reach
+            them.
+          </Typography>
+        )}
+        {coverage.skippedPods > 0 && (
+          <Typography variant="body2" sx={{ mt: 1 }}>
+            {coverage.skippedPods} matching Pods are Istio components that do not take selector
+            policies: waypoints need a targetRef, and ztunnel, istiod and CNI are not workloads.
+          </Typography>
+        )}
+        {coverage.ambientCoverage && (
+          <Typography variant="body2" sx={{ mt: 1 }}>
+            On ambient Pods: {enforcementLabel(coverage.ambientCoverage).label}.
+          </Typography>
+        )}
+        <Typography variant="body2" sx={{ mt: 1 }}>
+          This is based on the Pods visible now; new matching Pods may use a different data plane.
         </Typography>
       </ConfigWarning>
     );
@@ -446,10 +489,7 @@ function RulesTable({ rules }: { rules: AuthorizationRule[] }) {
 
 /* ------------------------------ PeerAuthentication ------------------------------ */
 
-export function peerAuthenticationHeaderInfo(
-  pa: PeerAuthentication,
-  rootNamespace: string | null
-): Row[] {
+export function peerAuthenticationHeaderInfo(pa: PeerAuthentication, root: MeshRoot): Row[] {
   return [
     {
       name: 'mTLS mode',
@@ -465,7 +505,10 @@ export function peerAuthenticationHeaderInfo(
     },
     {
       name: 'Scope',
-      value: peerAuthenticationScope(pa, rootNamespace),
+      value:
+        root.state === 'loading'
+          ? 'Checking the mesh root namespace…'
+          : peerAuthenticationScope(pa, knownRoot(root)),
       hideIfEmpty: false,
     },
   ];
@@ -474,17 +517,7 @@ export function peerAuthenticationHeaderInfo(
 export function peerAuthenticationSections(pa: PeerAuthentication): ReactNode[] {
   const overrides = pa.portOverrides;
   return [
-    pa.mtlsMode === 'PERMISSIVE' ? (
-      <ConfigWarning key="permissive" severity="info" title="PERMISSIVE accepts plaintext">
-        Workloads in scope accept both mTLS and plaintext traffic. This is the migration setting;
-        switch to STRICT once all clients are in the mesh.
-      </ConfigWarning>
-    ) : null,
-    pa.mtlsMode === 'DISABLE' ? (
-      <ConfigWarning key="disable" severity="warning" title="mTLS is disabled">
-        Traffic to workloads in scope is not encrypted or authenticated by the mesh.
-      </ConfigWarning>
-    ) : null,
+    <PeerAuthModeNotices key="mode" policy={pa} />,
     overrides.length ? (
       <SectionBox key="ports" title="Port-level overrides">
         <SpecTable
@@ -500,6 +533,107 @@ export function peerAuthenticationSections(pa: PeerAuthentication): ReactNode[] 
       </SectionBox>
     ) : null,
   ];
+}
+
+/** Under "Applies to": a newer duplicate is configured with a scope but not used. */
+export function peerAuthenticationAppliesToNote(pa: PeerAuthentication): ReactNode {
+  return <PeerAuthAppliesNote policy={pa} />;
+}
+
+/**
+ * Istio keeps the oldest namespace-wide (or mesh-wide) PeerAuthentication.
+ * The siblings are read from this policy's own cluster.
+ */
+function usePeerAuthPrecedence(policy: PeerAuthentication) {
+  const query = PeerAuthentication.useList({
+    namespace: policy.metadata.namespace,
+    ...(policy.cluster ? { cluster: policy.cluster } : {}),
+  });
+  return peerAuthPrecedence(policy, { items: query.items, state: listState(query) });
+}
+
+function PeerAuthAppliesNote({ policy }: { policy: PeerAuthentication }) {
+  const precedence = usePeerAuthPrecedence(policy);
+  if (precedence.state === 'ignored') {
+    return (
+      <Typography variant="body2" color="warning.main" sx={{ mt: 0.5 }}>
+        Not in effect: Istio uses the older {precedence.oldest.metadata.name} instead.
+      </Typography>
+    );
+  }
+  if (precedence.state === 'unconfirmed') {
+    return (
+      <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
+        Whether Istio uses this policy is unconfirmed: the other PeerAuthentications here could not
+        be read.
+      </Typography>
+    );
+  }
+  return null;
+}
+
+/**
+ * What the mode means, said only for a policy Istio uses. A newer duplicate is
+ * shown as configured but not in effect, and while the duplicates cannot be
+ * read the mode is described conditionally.
+ */
+function PeerAuthModeNotices({ policy }: { policy: PeerAuthentication }) {
+  const precedence = usePeerAuthPrecedence(policy);
+  const scope = appliesToScope({
+    kind: 'PeerAuthentication',
+    namespace: policy.metadata.namespace ?? '',
+    attachment: policy.attachmentKind,
+    labels: policy.selectorLabels,
+    root: meshRoot(useMeshConfig()),
+  });
+  if (precedence.state === 'loading' || scope.type === 'pending') return null;
+  // istiod drops a selector on a PeerAuthentication in the root namespace.
+  if (scope.type === 'ignored') {
+    return (
+      <ConfigWarning severity="warning" title="Not in effect: selector in the mesh root namespace">
+        Istio ignores a PeerAuthentication with a workload selector in the mesh root namespace, so
+        its mode ({policy.mtlsMode}) and port overrides do not apply anywhere.
+      </ConfigWarning>
+    );
+  }
+  if (precedence.state === 'ignored') {
+    return (
+      <ConfigWarning severity="warning" title="Not in effect: Istio uses an older policy">
+        Istio uses {precedence.oldest.metadata.name}, created earlier in this namespace, and ignores
+        this one. Its mode ({policy.mtlsMode}) and port overrides do not apply.
+      </ConfigWarning>
+    );
+  }
+  const conditional = precedence.state === 'unconfirmed';
+  const prefix = conditional ? 'If this policy is in effect, workloads' : 'Workloads';
+  return (
+    <>
+      {precedence.state === 'in-effect' && precedence.ignored.length > 0 && (
+        <ConfigWarning severity="info" title="Newer duplicates are ignored">
+          Istio uses this policy and ignores the newer{' '}
+          {precedence.ignored.map(p => p.metadata.name).join(', ')}.
+        </ConfigWarning>
+      )}
+      {conditional && (
+        <ConfigWarning severity="info" title="Precedence unconfirmed">
+          The other PeerAuthentications in this namespace could not be read, so whether Istio uses
+          this one, the oldest, is not known.
+        </ConfigWarning>
+      )}
+      {policy.mtlsMode === 'PERMISSIVE' && (
+        <ConfigWarning severity="info" title="PERMISSIVE accepts plaintext">
+          {prefix} in scope accept both mTLS and plaintext traffic. This is the migration setting;
+          switch to STRICT once all clients are in the mesh.
+        </ConfigWarning>
+      )}
+      {policy.mtlsMode === 'DISABLE' && (
+        <ConfigWarning severity="warning" title="mTLS is disabled">
+          {conditional ? 'If this policy is in effect, traffic' : 'Traffic'} to workloads in scope
+          is not encrypted or authenticated by the mesh.
+        </ConfigWarning>
+      )}
+    </>
+  );
 }
 
 /* ------------------------------ RequestAuthentication ------------------------------ */
@@ -563,20 +697,62 @@ export function AttachmentCell({
   spec: AuthorizationPolicySpec;
   namespace?: string;
 }) {
-  const refs = spec.targetRefs ?? (spec.targetRef ? [spec.targetRef] : []);
-  if (refs.length > 0) {
-    return <TextList items={refs.map(r => `${r.kind ?? '?'}/${r.name ?? '?'}`)} />;
-  }
-  if (spec.selector?.matchLabels) {
-    return (
-      <TextList items={Object.entries(spec.selector.matchLabels).map(([k, v]) => `${k}=${v}`)} />
-    );
-  }
-  return (
-    <Typography variant="body2" color="text.secondary">
-      all of {namespace}
+  const scope = appliesToScope({
+    kind: 'AuthorizationPolicy',
+    namespace: namespace ?? '',
+    attachment: attachmentKind(spec, spec.selector?.matchLabels),
+    labels: spec.selector?.matchLabels,
+    root: meshRoot(useMeshConfig()),
+  });
+  const note = (text: string) => (
+    <Typography variant="caption" color="text.secondary">
+      {text}
     </Typography>
   );
+  const labels = (l: Record<string, string> | undefined) => (
+    <TextList items={Object.entries(l ?? {}).map(([k, v]) => `${k}=${v}`)} />
+  );
+  switch (scope.type) {
+    case 'targetRef':
+      return (
+        <TextList items={normaliseTargetRefs(spec).map(r => `${r.kind ?? '?'}/${r.name ?? '?'}`)} />
+      );
+    case 'pending':
+      return (
+        <Typography variant="body2" color="text.disabled">
+          …
+        </Typography>
+      );
+    case 'selector':
+      return (
+        <Box>
+          {labels(scope.labels)}
+          {scope.rootUnconfirmed && note('scope unconfirmed')}
+        </Box>
+      );
+    case 'mesh-selector':
+      return (
+        <Box>
+          {labels(scope.labels)}
+          {note('in every namespace')}
+        </Box>
+      );
+    case 'mesh':
+      return (
+        <Typography variant="body2" color="text.secondary">
+          mesh-wide
+        </Typography>
+      );
+    default:
+      return (
+        <Box>
+          <Typography variant="body2" color="text.secondary">
+            all of {namespace}
+          </Typography>
+          {scope.type === 'namespace' && scope.rootUnconfirmed && note('scope unconfirmed')}
+        </Box>
+      );
+  }
 }
 
 export { Link };

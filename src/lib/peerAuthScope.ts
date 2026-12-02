@@ -51,7 +51,67 @@ export interface RootPolicyList<P> extends PolicyList<P> {
   verified: boolean;
 }
 
-type Mtls = { attachmentKind?: string; mtlsMode?: string };
+type Mtls = {
+  attachmentKind?: string;
+  mtlsMode?: string;
+  metadata?: { name?: string; creationTimestamp?: string };
+};
+
+/** Milliseconds since the epoch, or Infinity when the timestamp is missing. */
+function createdAt(p: Mtls): number {
+  const t = Date.parse(p.metadata?.creationTimestamp ?? '');
+  return Number.isFinite(t) ? t : Infinity;
+}
+
+/**
+ * Istio keeps the oldest namespace-wide policy and ignores newer duplicates;
+ * policies created in the same second go by name. A policy with no timestamp
+ * sorts last, so it never displaces one whose age is known.
+ */
+export function namespaceWidePolicies<P extends Mtls>(list: PolicyList<P>): P[] {
+  return (list.items ?? [])
+    .filter(p => p.attachmentKind === 'namespace')
+    .sort((a, b) => {
+      const first = createdAt(a);
+      const second = createdAt(b);
+      if (first !== second) return first < second ? -1 : 1;
+      const x = a.metadata?.name ?? '';
+      const y = b.metadata?.name ?? '';
+      return x < y ? -1 : x > y ? 1 : 0;
+    });
+}
+
+export type PeerAuthPrecedence<P> =
+  /** Not namespace-wide (or mesh-wide), so duplicates do not apply to it. */
+  | { state: 'not-applicable' }
+  | { state: 'loading' }
+  /** The other policies could not all be read. */
+  | { state: 'unconfirmed' }
+  /** Istio uses this policy; `ignored` are the newer ones it drops. */
+  | { state: 'in-effect'; ignored: P[] }
+  /** Istio uses `oldest` and drops this one. */
+  | { state: 'ignored'; oldest: P };
+
+/**
+ * Whether Istio uses this namespace-wide PeerAuthentication or an older one in
+ * the same namespace. The list must hold one cluster's policies: the same
+ * namespace in another cluster is another mesh's.
+ */
+export function peerAuthPrecedence<P extends Mtls>(
+  policy: P,
+  siblings: PolicyList<P>
+): PeerAuthPrecedence<P> {
+  if (policy.attachmentKind !== 'namespace') return { state: 'not-applicable' };
+  if (siblings.state === 'loading') return { state: 'loading' };
+  if (siblings.state !== 'complete') return { state: 'unconfirmed' };
+  const wide = namespaceWidePolicies(siblings);
+  const name = policy.metadata?.name;
+  const oldest = wide[0];
+  if (!oldest || oldest.metadata?.name === name) {
+    return { state: 'in-effect', ignored: wide.slice(1) };
+  }
+  return { state: 'ignored', oldest };
+}
 
 export type EffectiveMtls<P> =
   /** A namespace-wide policy sets the mode itself. */
@@ -80,8 +140,7 @@ export function effectiveMtls<P extends Mtls>(
   namespace: PolicyList<P>,
   root: RootPolicyList<P>
 ): EffectiveMtls<P> {
-  const wide = (list: PolicyList<P>) =>
-    (list.items ?? []).find(p => p.attachmentKind === 'namespace');
+  const wide = (list: PolicyList<P>) => namespaceWidePolicies(list)[0];
   const sets = (p: P | undefined) => Boolean(p?.mtlsMode && p.mtlsMode !== 'UNSET');
 
   const namespaceWide = wide(namespace);

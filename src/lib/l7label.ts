@@ -34,6 +34,17 @@ export function enforcementLabel(coverage: L7Coverage): EnforcementLabel {
       return { label: `${layer} — enforced by sidecars`, color: 'info' };
     case 'covered':
       return { label: `${layer} — attached to ${coverage.through}`, color: 'success' };
+    case 'selected':
+      if (!coverage.envoyPods && !coverage.ambientPods) {
+        return { label: `${layer} — no matching pod enforces it`, color: 'warning' };
+      }
+      // Only ambient Pods enforce it; the others are outside or skipped.
+      if (!coverage.envoyPods && coverage.ambientCoverage) {
+        return enforcementLabel(coverage.ambientCoverage);
+      }
+      return coverage.ambientPods
+        ? { label: `${layer} — mixed Envoy and ambient pods`, color: 'warning' }
+        : { label: `${layer} — matching pods use Envoy`, color: 'info' };
     case 'dangling':
       return { label: `${layer} — target not found`, color: 'error' };
     // Says what this policy does, not what the traffic gets: another ALLOW

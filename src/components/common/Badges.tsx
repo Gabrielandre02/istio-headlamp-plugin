@@ -1,8 +1,10 @@
 import { Icon } from '@iconify/react';
 import { Router } from '@kinvolk/headlamp-plugin/lib';
 import { Box, Chip, Link as MuiLink, Tooltip, Typography } from '@mui/material';
+import { ReactNode } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
 import { MeshMode, MeshState } from '../../lib/mesh';
+import { AppliesToScope, appliesToScope, MeshRoot } from '../../lib/policyScope';
 import { IstioObject } from '../../resources/base';
 import { LabelPairs } from './SpecSection';
 
@@ -39,38 +41,112 @@ export function MeshBadge({ state }: { state: MeshState }) {
  * Ambient-era resources attach through `targetRefs` (a Gateway API style
  * reference to a Service or waypoint Gateway), while sidecar-era ones use a
  * label selector. Showing which mechanism is in play, and that "neither" means
- * namespace-wide, removes most of the guesswork around policy scope.
+ * namespace-wide, removes most of the guesswork around policy scope. In the
+ * mesh root namespace the same fields can reach every namespace, depending on
+ * the kind; `appliesToScope` holds those rules.
  */
-export function AppliesTo({ resource }: { resource: IstioObject }) {
-  const kind = resource.attachmentKind;
-  const namespace = resource.metadata.namespace;
-
-  if (kind === 'targetRef') {
-    return (
-      <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
-        {resource.targetRefs.map((ref, i) => (
-          <TargetRefChip key={i} refObj={ref} fallbackNamespace={namespace} />
-        ))}
-      </Box>
-    );
-  }
-
-  if (kind === 'selector') {
-    return (
-      <Box>
-        <Typography variant="body2" color="text.secondary" sx={{ mb: 0.5 }}>
-          Workloads in <b>{namespace}</b> matching:
-        </Typography>
-        <LabelPairs labels={resource.selectorLabels} />
-      </Box>
-    );
-  }
-
+export function AppliesTo({
+  resource,
+  root,
+  note,
+}: {
+  resource: IstioObject;
+  root: MeshRoot;
+  /** Shown under the scope, for what the kind alone cannot say. */
+  note?: ReactNode;
+}) {
+  const scope = appliesToScope({
+    kind: (resource.constructor as { kind?: string }).kind,
+    namespace: resource.metadata.namespace ?? '',
+    attachment: resource.attachmentKind,
+    labels: resource.selectorLabels,
+    root,
+  });
   return (
-    <Typography variant="body2">
-      All workloads in namespace <b>{namespace}</b>
+    <Box>
+      <ScopeView scope={scope} resource={resource} />
+      {note}
+    </Box>
+  );
+}
+
+const ROOT_UNCONFIRMED =
+  'Scope unconfirmed: the mesh root namespace could not be confirmed, and this namespace may be it.';
+
+function ScopeView({ scope, resource }: { scope: AppliesToScope; resource: IstioObject }) {
+  const caption = (text: string) => (
+    <Typography variant="body2" color="text.secondary" sx={{ mb: 0.5 }}>
+      {text}
     </Typography>
   );
+  switch (scope.type) {
+    case 'targetRef':
+      return (
+        <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
+          {resource.targetRefs.map((ref, i) => (
+            <TargetRefChip key={i} refObj={ref} fallbackNamespace={resource.metadata.namespace} />
+          ))}
+        </Box>
+      );
+    case 'pending':
+      return (
+        <Typography variant="body2" color="text.disabled">
+          Checking the mesh root namespace…
+        </Typography>
+      );
+    case 'namespace':
+      return (
+        <Box>
+          <Typography variant="body2">
+            All workloads in namespace <b>{scope.namespace}</b>
+          </Typography>
+          {scope.rootUnconfirmed && caption(ROOT_UNCONFIRMED)}
+        </Box>
+      );
+    case 'selector':
+      return (
+        <Box>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 0.5 }}>
+            Workloads in <b>{scope.namespace}</b> matching:
+          </Typography>
+          <LabelPairs labels={scope.labels} />
+          {scope.rootUnconfirmed && caption(ROOT_UNCONFIRMED)}
+        </Box>
+      );
+    case 'mesh':
+      return <Typography variant="body2">All applicable workloads across the mesh</Typography>;
+    case 'sidecar-default':
+      return (
+        <Typography variant="body2">
+          Mesh default for sidecars in namespaces without a Sidecar of their own
+        </Typography>
+      );
+    case 'mesh-selector':
+      return (
+        <Box>
+          {caption('Workloads in every namespace matching:')}
+          <LabelPairs labels={scope.labels} />
+        </Box>
+      );
+    case 'ignored':
+      return (
+        <Box>
+          {caption(
+            'Ignored: Istio drops a workload selector on this kind in the mesh root namespace.'
+          )}
+          <LabelPairs labels={scope.labels} />
+        </Box>
+      );
+    case 'version-dependent':
+      return (
+        <Box>
+          {caption(
+            'Istio 1.32 and later: matching workloads in every namespace, unless a workload-specific ProxyConfig in their own namespace takes precedence. Earlier versions match only the root namespace.'
+          )}
+          <LabelPairs labels={scope.labels} />
+        </Box>
+      );
+  }
 }
 
 export function TargetRefChip({

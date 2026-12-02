@@ -251,6 +251,58 @@ test('a STATIC ServiceEntry without endpoints or a selector is flagged', async (
   await expect(page.getByText('these endpoints are the only backends')).toBeVisible();
 });
 
+// Policies in the mesh root namespace reach every namespace; a page that
+// says "All workloads in namespace istio-system" understates them.
+test('a selectorless PeerAuthentication in the root applies mesh-wide', async ({ page }) => {
+  await go(page, '/istio/peerauthentications/istio-system/default');
+  await expect(page.getByText('All applicable workloads across the mesh')).toBeVisible();
+  await expect(page.getByText('All workloads in namespace')).toHaveCount(0);
+});
+
+test('a root AuthorizationPolicy selector matches every namespace', async ({ page }) => {
+  await go(page, '/istio/authorizationpolicies/istio-system/e2e-root-selector');
+  const appliesTo = page.getByText('Workloads in every namespace matching:').locator('xpath=..');
+  await expect(appliesTo.getByText('app=e2e-none')).toBeVisible();
+});
+
+test('a root PeerAuthentication selector is shown as not in effect', async ({ page }) => {
+  await go(page, '/istio/peerauthentications/istio-system/e2e-root-selector-pa');
+  await expect(page.getByText('Not in effect: selector in the mesh root namespace')).toBeVisible();
+});
+
+// Istio keeps the oldest namespace-wide PeerAuthentication.
+test('a newer duplicate PeerAuthentication is shown as not in effect', async ({ page }) => {
+  await go(page, '/istio/peerauthentications/e2e-dual-dataplane/e2e-pa-b');
+  await expect(page.getByText('Not in effect: Istio uses an older policy')).toBeVisible();
+  await expect(
+    page.getByText('Not in effect: Istio uses the older e2e-pa-a instead.')
+  ).toBeVisible();
+  // Its PERMISSIVE mode is configured, not applied.
+  await expect(page.getByText('PERMISSIVE accepts plaintext')).toHaveCount(0);
+});
+
+test('the oldest PeerAuthentication names the duplicates it overrides', async ({ page }) => {
+  await go(page, '/istio/peerauthentications/e2e-dual-dataplane/e2e-pa-a');
+  await expect(page.getByText('Newer duplicates are ignored')).toBeVisible();
+  await expect(page.getByText('Not in effect: Istio uses an older policy')).toHaveCount(0);
+});
+
+test('a Namespace page names ignored duplicate PeerAuthentications', async ({ page }) => {
+  await go(page, '/namespaces/e2e-dual-dataplane');
+  const section = istioSection(page);
+  await section.scrollIntoViewIfNeeded();
+  await expect(
+    section.getByText('Ignored newer PeerAuthentications: e2e-dual-dataplane/e2e-pa-b')
+  ).toBeVisible();
+});
+
+test("a Service page lists policies on its waypoint's GatewayClass", async ({ page }) => {
+  await go(page, '/services/shop/reviews');
+  const section = istioSection(page);
+  await section.scrollIntoViewIfNeeded();
+  await expect(section.getByRole('link', { name: 'istio-system/e2e-gatewayclass' })).toBeVisible();
+});
+
 test('the waypoints page lists the shop waypoint', async ({ page }) => {
   await go(page, '/istio/waypoints');
   await expect(page.getByRole('link', { name: 'shop-waypoint' }).first()).toBeVisible();

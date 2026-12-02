@@ -1,8 +1,14 @@
 import { AuthorizationRule } from '../resources/types';
 import { ztunnelRules } from './analyze';
 import { InjectorState } from './injectionParse';
-import { WAYPOINT_FOR } from './labels';
-import { namespaceMeshState, resolveWaypoint } from './mesh';
+import { AMBIENT_REDIRECTION, WAYPOINT_FOR } from './labels';
+import {
+  istioInfraRole,
+  namespaceMeshState,
+  podMeshState,
+  proxyContainer,
+  resolveWaypoint,
+} from './mesh';
 
 /**
  * Whether an AuthorizationPolicy's L7 rules are actually enforced.
@@ -64,6 +70,23 @@ export type L7Coverage =
     }
   /** The targets attach to programmed, addressed waypoint or gateway proxies. */
   | { state: 'covered'; requirements: string[]; via: string[]; through: 'waypoint' | 'gateway' }
+  /**
+   * A root-namespace selector, judged from the Pods it matches now: Envoy
+   * (sidecars and gateways) enforces L7 itself, ztunnel decides for ambient
+   * Pods, and the rest are not reached. Both counts can be zero, when every
+   * matching Pod is outside the mesh or a proxy that ignores selectors.
+   */
+  | {
+      state: 'selected';
+      requirements: string[];
+      envoyPods: number;
+      ambientPods: number;
+      /** Matching Pods outside the mesh. */
+      outsidePods: number;
+      /** Waypoints and ztunnel ignore selector policies; istiod and CNI are not proxies. */
+      skippedPods: number;
+      ambientCoverage?: L7Coverage;
+    }
   /** A targetRef names something that does not exist, so nothing enforces it. */
   | { state: 'dangling'; requirements: string[]; missing: string[]; targetKind: string }
   /**
@@ -133,6 +156,7 @@ export interface L7Subject {
   targetRefs: Array<{ group?: string; kind?: string; name?: string; namespace?: string }>;
   /** `targetRef`, `selector` or `namespace`, as Istio resolves attachment. */
   attachmentKind: 'targetRef' | 'selector' | 'namespace';
+  selectorLabels?: Record<string, string>;
   /** The action (ALLOW when unset) and rules decide what ztunnel makes of L7. */
   spec?: { action?: string; rules?: AuthorizationRule[] };
 }
@@ -177,6 +201,18 @@ export interface L7Inputs {
     metadata: { name: string; labels?: Record<string, string> };
     cluster?: string;
   }> | null;
+  /** The policy cluster's Pods matching a root-namespace selector. */
+  pods?: Array<{
+    metadata: {
+      namespace?: string;
+      labels?: Record<string, string>;
+      annotations?: Record<string, string>;
+    };
+    cluster?: string;
+    jsonData?: { spec?: { containers?: Array<{ name?: string }>; hostNetwork?: boolean } };
+  }> | null;
+  /** The Pod list answered in full for the policy's cluster. */
+  podsComplete?: boolean;
   services: Array<{
     metadata: { name: string; namespace?: string; labels?: Record<string, string> };
   }> | null;
@@ -207,7 +243,7 @@ interface GatewayStatus {
  * Be conservative when either generation is unavailable: the condition may
  * describe an older spec, so the caller must treat programming as unknown.
  */
-function hasProgrammedAddress(gateway: {
+export function hasProgrammedAddress(gateway: {
   metadata?: { generation?: number };
   jsonData?: { status?: GatewayStatus };
 }): boolean {
@@ -252,7 +288,10 @@ function selectorCoverage(
   // included. With the root unconfirmed, this namespace may be the root and
   // the policy mesh-wide, so neither data plane can be named.
   // Without ztunnel every workload enforces it in its sidecar, root or not.
-  if (inputs.rootVerified === false && (inputs.ambientEnabled || inputs.ambientUnknown)) {
+  if (
+    inputs.rootVerified === false &&
+    (policyNs === inputs.rootNamespace || inputs.ambientEnabled || inputs.ambientUnknown)
+  ) {
     return {
       state: 'unknown',
       requirements,
@@ -264,6 +303,9 @@ function selectorCoverage(
   // The root namespace's policies reach every namespace: sidecar workloads
   // enforce them themselves, and ztunnel does for ambient ones.
   if (inputs.rootNamespace && policyNs === inputs.rootNamespace) {
+    if (policy.attachmentKind === 'selector') {
+      return rootSelectorCoverage(policy, inputs, requirements, action, reason);
+    }
     if (inputs.ambientUnknown) return unconfirmed();
     if (!inputs.ambientEnabled) return { state: 'sidecar', requirements, scope: 'mesh' };
     return ztunnelVerdict(policy, requirements, action, reason, 'mesh');
@@ -318,6 +360,103 @@ function selectorCoverage(
         reason: `namespace ${policyNs} is not in the mesh (${dataPlane.reason}), so only workloads that join it on their own are covered`,
       };
   }
+}
+
+/** A root selector crosses namespaces, so the root namespace's labels cannot classify it. */
+function rootSelectorCoverage(
+  policy: L7Subject,
+  inputs: L7Inputs,
+  requirements: string[],
+  action: string,
+  reason: string
+): L7Coverage {
+  if (!inputs.pods || !inputs.podsComplete || !inputs.namespaces) {
+    return {
+      state: 'unknown',
+      requirements,
+      reason: 'the Pod or Namespace list needed to resolve this mesh-wide selector is not readable',
+    };
+  }
+  const labels = Object.entries(policy.selectorLabels ?? {});
+  const selected = inputs.pods.filter(
+    pod =>
+      (!policy.cluster || !pod.cluster || pod.cluster === policy.cluster) &&
+      labels.every(([key, value]) => pod.metadata.labels?.[key] === value)
+  );
+  if (selected.length === 0) {
+    return {
+      state: 'unknown',
+      requirements,
+      reason:
+        'no currently visible Pod matches this mesh-wide selector; future workloads may match',
+    };
+  }
+  let envoyPods = 0;
+  let ambientPods = 0;
+  let outsidePods = 0;
+  let skippedPods = 0;
+  let unclassified = 0;
+  let unenrolled = 0;
+  for (const pod of selected) {
+    const role = istioInfraRole(pod as any);
+    if (role === 'waypoint proxy' || role === 'Istio ztunnel') {
+      // Waypoints take targetRef policies only, and ztunnel is not a workload.
+      skippedPods++;
+      continue;
+    }
+    if (role) {
+      // Gateways run Envoy and honour selectors; istiod and CNI are no proxy.
+      if (proxyContainer(pod as any)) envoyPods++;
+      else skippedPods++;
+      continue;
+    }
+    const namespace = inputs.namespaces.find(
+      ns =>
+        ns.metadata.name === pod.metadata.namespace &&
+        (!policy.cluster || !ns.cluster || ns.cluster === policy.cluster)
+    );
+    const state = podMeshState(pod as any, namespace as any, inputs.injectors);
+    if (state.mode === 'sidecar') {
+      envoyPods++;
+    } else if (state.mode === 'ambient') {
+      // The labels say the Pod is meant for ambient; Istio marks the ones it
+      // actually enrolled, and traffic of the others bypasses ztunnel.
+      if (pod.metadata.annotations?.[AMBIENT_REDIRECTION] === 'enabled') ambientPods++;
+      else unenrolled++;
+    } else if (state.mode === 'unknown') {
+      unclassified++;
+    } else {
+      outsidePods++;
+    }
+  }
+  if (unclassified || unenrolled) {
+    const parts = [
+      unclassified ? `${unclassified} with an unknown data plane` : '',
+      unenrolled
+        ? `${unenrolled} labelled for ambient but not marked enrolled by Istio (${AMBIENT_REDIRECTION})`
+        : '',
+    ].filter(Boolean);
+    return {
+      state: 'unknown',
+      requirements,
+      reason: `of the matching Pods, ${parts.join(
+        ' and '
+      )}; ${envoyPods} use Envoy and ${ambientPods} are in ambient`,
+    };
+  }
+  const counts = { envoyPods, ambientPods, outsidePods, skippedPods };
+  if (!ambientPods) return { state: 'selected', requirements, ...counts };
+  if (inputs.ambientUnknown) return ambientUnconfirmed(inputs, requirements);
+  if (!inputs.ambientEnabled) {
+    return {
+      state: 'unknown',
+      requirements,
+      reason: 'matching Pods appear ambient, but no ztunnel was found',
+    };
+  }
+  const ambientCoverage = ztunnelVerdict(policy, requirements, action, reason, 'mesh');
+  if (!envoyPods && !outsidePods && !skippedPods) return ambientCoverage;
+  return { state: 'selected', requirements, ...counts, ambientCoverage };
 }
 
 export const DRY_RUN_ANNOTATION = 'istio.io/dry-run';

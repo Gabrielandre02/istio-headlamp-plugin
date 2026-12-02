@@ -33,6 +33,7 @@ export class WasmPlugin extends IstioObject<WasmPluginSpec> {
 
 /** Introduced in Istio 1.26 for Gateway-API style extension attachment. */
 export interface TrafficExtensionSpec {
+  selector?: WorkloadSelector;
   targetRefs?: PolicyTargetReference[];
   phase?: string;
   priority?: number;

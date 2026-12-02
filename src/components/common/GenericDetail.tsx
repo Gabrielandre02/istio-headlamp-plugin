@@ -3,6 +3,7 @@ import { Box } from '@mui/material';
 import { ReactNode } from 'react';
 import { useParams } from 'react-router-dom';
 import { useMeshConfig } from '../../lib/meshConfig';
+import { MeshRoot, meshRoot } from '../../lib/policyScope';
 import { IstioObject } from '../../resources/base';
 import { AppliesTo } from './Badges';
 import { FullSpec } from './FullSpec';
@@ -11,11 +12,13 @@ import { Row } from './SpecSection';
 export interface IstioDetailProps<T extends IstioObject = IstioObject> {
   resourceClass: any;
   /** Rows merged into the header info table. */
-  headerInfo?: (item: T, rootNamespace: string | null) => Row[];
+  headerInfo?: (item: T, root: MeshRoot) => Row[];
   /** Typed sections rendered above the generic spec view. */
   sections?: (item: T) => ReactNode[];
   /** Hide the "Applies to" section, for resources where it is meaningless. */
   hideAppliesTo?: boolean;
+  /** Shown under "Applies to", for what the kind alone cannot say. */
+  appliesToNote?: (item: T) => ReactNode;
 }
 
 /**
@@ -32,15 +35,13 @@ export function GenericDetail<T extends IstioObject>({
   headerInfo,
   sections,
   hideAppliesTo,
+  appliesToNote,
 }: IstioDetailProps<T>) {
   const { name, namespace } = useParams<{ name: string; namespace: string }>();
-  // A fallback namespace is useful elsewhere, but it cannot prove the scope
-  // of a PeerAuthentication when mesh configuration is still unreadable.
-  const meshConfig = useMeshConfig();
-  const rootNamespace =
-    meshConfig.loading || meshConfig.error || !meshConfig.sourceName
-      ? null
-      : meshConfig.rootNamespace;
+  // The same reading of the root as the policy lists and the L7 verdict use;
+  // with no mesh config at all istiod falls back to its own namespace, which
+  // counts as known.
+  const root = meshRoot(useMeshConfig());
 
   return (
     // Plugin routes render without the padding Headlamp's own pages get, so the
@@ -52,7 +53,7 @@ export function GenericDetail<T extends IstioObject>({
         namespace={namespace}
         withEvents
         extraInfo={(item: T | null) =>
-          item && headerInfo ? headerInfo(item, rootNamespace).map(toNameValueRow) : []
+          item && headerInfo ? headerInfo(item, root).map(toNameValueRow) : []
         }
         extraSections={(item: T) => {
           if (!item) return [];
@@ -61,7 +62,7 @@ export function GenericDetail<T extends IstioObject>({
           if (!hideAppliesTo) {
             nodes.push(
               <SectionBox key="applies-to" title="Applies to">
-                <AppliesTo resource={item} />
+                <AppliesTo resource={item} root={root} note={appliesToNote?.(item)} />
               </SectionBox>
             );
           }

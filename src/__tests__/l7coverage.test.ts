@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { l7Requirements } from '../lib/analyze';
 import { isDryRun, L7Inputs, L7Subject, resolveL7Coverage } from '../lib/l7decision';
+import { enforcementLabel } from '../lib/l7label';
 import { AuthorizationRule } from '../resources/types';
 import { unreadable, withDefaultTag, withoutDefaultTag } from './injectorFixtures';
 
@@ -29,6 +30,27 @@ const service = (name: string, namespace: string, labels: Record<string, string>
   metadata: { name, namespace, labels },
 });
 
+/**
+ * A Pod as the API returns it. One without a sidecar carries the annotation
+ * Istio adds once it enrolls the Pod in ambient, as shop/reviews does on kind;
+ * pass `enrolled: false` for one it has not enrolled.
+ */
+const selectedPod = (
+  name: string,
+  namespace: string,
+  labels: Record<string, string> = { app: 'reviews' },
+  containers: Array<{ name: string }> = [],
+  enrolled = containers.length === 0
+) => ({
+  metadata: {
+    name,
+    namespace,
+    labels,
+    ...(enrolled ? { annotations: { 'ambient.istio.io/redirection': 'enabled' } } : {}),
+  },
+  jsonData: { spec: { containers } },
+});
+
 const namespace = (name: string, labels: Record<string, string> = {}) => ({
   metadata: { name, labels },
 });
@@ -41,6 +63,8 @@ const READY: L7Inputs = {
   namespaces: [namespace('shop', { 'istio.io/dataplane-mode': 'ambient' })],
   services: [service('reviews', 'shop', { 'istio.io/use-waypoint': 'shop-waypoint' })],
   rootNamespace: 'istio-system',
+  pods: [selectedPod('reviews', 'shop')],
+  podsComplete: true,
 };
 
 /** A namespace whose pods get sidecars, in a cluster that also runs ztunnel. */
@@ -539,6 +563,7 @@ const selectorPolicy = (action: string, rules: AuthorizationRule[], ns = 'shop')
   l7Requirements: l7Requirements(rules),
   targetRefs: [],
   attachmentKind: 'selector',
+  selectorLabels: { app: 'reviews' },
   spec: { action, rules },
 });
 
@@ -686,8 +711,9 @@ describe('which data plane enforces a selector policy', () => {
       resolveL7Coverage(selectorPolicy('ALLOW', [paths], 'istio-system'), {
         ...READY,
         ambientEnabled: false,
+        pods: [selectedPod('reviews', 'shop', { app: 'reviews' }, [{ name: 'istio-proxy' }])],
       }).state
-    ).toBe('sidecar');
+    ).toBe('selected');
   });
 });
 
@@ -721,6 +747,150 @@ describe('selector policy edge cases', () => {
   it('does not name the namespace label for a mesh-wide policy', () => {
     const result = resolveL7Coverage(meshWide('ALLOW', [paths]), READY);
     expect(result.state === 'ztunnel-denies' && result.reason).not.toContain('labelled');
+  });
+
+  it('recognizes a root selector that only matches an ingress Envoy', () => {
+    const result = resolveL7Coverage(
+      { ...meshWide('DENY', [paths]), selectorLabels: { istio: 'ingressgateway' } },
+      {
+        ...READY,
+        namespaces: [namespace('istio-system')],
+        pods: [
+          selectedPod(
+            'ingress',
+            'istio-system',
+            {
+              istio: 'ingressgateway',
+              'gateway.istio.io/managed': 'istio.io-gateway-controller',
+            },
+            [{ name: 'istio-proxy' }]
+          ),
+        ],
+      }
+    );
+    expect(result).toMatchObject({ state: 'selected', envoyPods: 1, ambientPods: 0 });
+  });
+
+  it('keeps both Envoy and ambient effects for a root selector spanning data planes', () => {
+    const result = resolveL7Coverage(meshWide('ALLOW', [paths]), {
+      ...READY,
+      pods: [
+        selectedPod('sidecar', 'shop', { app: 'reviews' }, [{ name: 'istio-proxy' }]),
+        selectedPod('ambient', 'shop'),
+      ],
+    });
+    expect(result).toMatchObject({
+      state: 'selected',
+      envoyPods: 1,
+      ambientPods: 1,
+      ambientCoverage: { state: 'ztunnel-denies' },
+    });
+  });
+
+  // A waypoint enforces targetRef policies only, and ztunnel's container is
+  // also named istio-proxy: neither is an Envoy that takes a selector policy.
+  it('does not count waypoint or ztunnel Pods as Envoy', () => {
+    const result = resolveL7Coverage(
+      { ...meshWide('DENY', [paths]), selectorLabels: { tier: 'proxy' } },
+      {
+        ...READY,
+        namespaces: [namespace('istio-system'), namespace('shop')],
+        pods: [
+          selectedPod(
+            'shop-waypoint',
+            'shop',
+            {
+              tier: 'proxy',
+              'gateway.istio.io/managed': 'istio.io-mesh-controller',
+              'gateway.networking.k8s.io/gateway-class-name': 'istio-waypoint',
+            },
+            [{ name: 'istio-proxy' }]
+          ),
+          selectedPod(
+            'ztunnel',
+            'istio-system',
+            { tier: 'proxy', app: 'ztunnel', 'app.kubernetes.io/part-of': 'istio' },
+            [{ name: 'istio-proxy' }]
+          ),
+          selectedPod(
+            'istiod',
+            'istio-system',
+            { tier: 'proxy', app: 'istiod', 'app.kubernetes.io/part-of': 'istio' },
+            [{ name: 'discovery' }]
+          ),
+        ],
+      }
+    );
+    expect(result).toMatchObject({
+      state: 'selected',
+      envoyPods: 0,
+      ambientPods: 0,
+      skippedPods: 3,
+    });
+    expect(enforcementLabel(result).label).toBe('L7 — no matching pod enforces it');
+  });
+
+  it('says nothing enforces a root selector whose Pods are all outside the mesh', () => {
+    const result = resolveL7Coverage(meshWide('DENY', [paths]), {
+      ...READY,
+      namespaces: [namespace('batch')],
+      pods: [selectedPod('job', 'batch', { app: 'reviews' }, [], false)],
+    });
+    expect(result).toMatchObject({
+      state: 'selected',
+      envoyPods: 0,
+      ambientPods: 0,
+      outsidePods: 1,
+    });
+  });
+
+  // With no Envoy among them, the verdict is ztunnel's, not a mix.
+  it('reports ztunnel when only ambient Pods enforce, beside Pods outside the mesh', () => {
+    const result = resolveL7Coverage(meshWide('DENY', [paths]), {
+      ...READY,
+      namespaces: [...READY.namespaces!, namespace('batch')],
+      pods: [
+        selectedPod('reviews', 'shop'),
+        selectedPod('job', 'batch', { app: 'reviews' }, [], false),
+      ],
+    });
+    expect(result).toMatchObject({
+      state: 'selected',
+      envoyPods: 0,
+      ambientPods: 1,
+      outsidePods: 1,
+    });
+    const ztunnel = result.state === 'selected' ? result.ambientCoverage : undefined;
+    expect(ztunnel).toBeDefined();
+    expect(enforcementLabel(result)).toEqual(enforcementLabel(ztunnel!));
+    expect(enforcementLabel(result).label).not.toContain('mixed');
+  });
+
+  // The namespace label is the intent; Istio marks the Pods it enrolled, and
+  // the traffic of the others bypasses ztunnel.
+  it('does not count an ambient-labelled Pod Istio has not enrolled', () => {
+    const result = resolveL7Coverage(meshWide('DENY', [paths]), {
+      ...READY,
+      pods: [selectedPod('reviews', 'shop', { app: 'reviews' }, [], false)],
+    });
+    expect(result.state).toBe('unknown');
+    expect(result.state === 'unknown' && result.reason).toContain('not marked enrolled');
+  });
+
+  it('does not infer a root selector from a partial Pod list', () => {
+    expect(
+      resolveL7Coverage(meshWide('DENY', [paths]), { ...READY, podsComplete: false }).state
+    ).toBe('unknown');
+  });
+
+  it('does not infer mesh-wide selector scope from an unconfirmed root without ambient', () => {
+    expect(
+      resolveL7Coverage(meshWide('DENY', [paths]), {
+        ...READY,
+        ambientEnabled: false,
+        rootVerified: false,
+      }).state
+    ).toBe('unknown');
   });
 
   it('cannot judge an ambient namespace while ztunnel cannot be read', () => {
@@ -1176,11 +1346,17 @@ describe('a root-namespace policy in a sidecar-only mesh', () => {
         ambientEnabled: false,
         rootVerified: true,
         namespaces: [namespace('istio-system')],
+        pods: [
+          selectedPod('ingress', 'istio-system', { app: 'reviews' }, [{ name: 'istio-proxy' }]),
+        ],
       })
     ).toEqual({
-      state: 'sidecar',
+      state: 'selected',
       requirements: ['rules[0].to[0].operation.paths'],
-      scope: 'mesh',
+      envoyPods: 1,
+      ambientPods: 0,
+      outsidePods: 0,
+      skippedPods: 0,
     });
   });
 

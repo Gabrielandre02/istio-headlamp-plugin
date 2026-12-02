@@ -300,3 +300,49 @@ spec:
   action: AUDIT
   rules:
     - from: [{source: {namespaces: [legacy]}}]
+---
+# A root-namespace selector reaches matching workloads in every namespace.
+# app=e2e-none matches no Pod, and the rule is L4, so nothing is denied.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: {name: e2e-root-selector, namespace: istio-system}
+spec:
+  selector: {matchLabels: {app: e2e-none}}
+  action: DENY
+  rules:
+    - to: [{operation: {ports: ["65000"]}}]
+---
+# Applies to every waypoint of the class; it denies one path nothing calls.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: {name: e2e-gatewayclass, namespace: istio-system}
+spec:
+  targetRefs:
+    - {kind: GatewayClass, group: gateway.networking.k8s.io, name: istio-waypoint}
+  action: DENY
+  rules:
+    - to: [{operation: {paths: ["/e2e-gatewayclass-probe"]}}]
+---
+# Two namespace-wide PeerAuthentications: Istio keeps the older one, and one
+# created in the same second goes by name, so e2e-pa-a is in effect either way.
+# The namespace runs no Pods.
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata: {name: e2e-pa-a, namespace: e2e-dual-dataplane}
+spec:
+  mtls: {mode: STRICT}
+---
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata: {name: e2e-pa-b, namespace: e2e-dual-dataplane}
+spec:
+  mtls: {mode: PERMISSIVE}
+---
+# Istio drops a PeerAuthentication selector in the root namespace (measured on
+# 1.30.1), so this has no effect; it also selects no Pod.
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata: {name: e2e-root-selector-pa, namespace: istio-system}
+spec:
+  selector: {matchLabels: {app: e2e-none}}
+  mtls: {mode: STRICT}

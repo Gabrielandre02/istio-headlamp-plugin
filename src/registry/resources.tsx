@@ -20,6 +20,7 @@ import {
   AttachmentCell,
   authorizationPolicyHeaderInfo,
   authorizationPolicySections,
+  peerAuthenticationAppliesToNote,
   peerAuthenticationHeaderInfo,
   peerAuthenticationSections,
   requestAuthenticationHeaderInfo,
@@ -34,6 +35,7 @@ import {
   virtualServiceHeaderInfo,
   virtualServiceSections,
 } from '../components/detail/VirtualServiceDetail';
+import { MeshRoot } from '../lib/policyScope';
 import { IstioObject } from '../resources/base';
 import { TrafficExtension, WasmPlugin } from '../resources/extensions';
 import {
@@ -72,10 +74,12 @@ export interface IstioResourceDef<T extends IstioObject = any> {
   columns?: any[];
   /** Replaces the generic list page, for resources that need more context. */
   listComponent?: () => ReactNode;
-  headerInfo?: (item: T, rootNamespace: string | null) => Row[];
+  headerInfo?: (item: T, root: MeshRoot) => Row[];
   sections?: (item: T) => ReactNode[];
   /** Set for resources where "Applies to" adds nothing. */
   hideAppliesTo?: boolean;
+  /** Shown under "Applies to", for what the kind alone cannot say. */
+  appliesToNote?: (item: T) => ReactNode;
 }
 
 const col = (
@@ -404,6 +408,7 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
     ],
     headerInfo: peerAuthenticationHeaderInfo,
     sections: peerAuthenticationSections,
+    appliesToNote: peerAuthenticationAppliesToNote,
   },
   {
     id: 'requestauthentications',

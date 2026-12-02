@@ -1,8 +1,10 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
+import { listState } from './access';
 import { useMeshStatus } from './detect';
 import { useSidecarInjectors } from './injection';
 import { L7Subject, resolveL7Coverage } from './l7decision';
 import { useMeshConfig } from './meshConfig';
+import { labelSelector, NO_POD_SELECTOR } from './policyScope';
 
 export type { L7Coverage, L7Inputs, L7Subject } from './l7decision';
 export { resolveL7Coverage } from './l7decision';
@@ -24,6 +26,22 @@ export function useL7Coverage(policy: L7Subject) {
     loading,
   } = useMeshStatus();
   const [namespaces, namespacesError] = K8s.ResourceClasses.Namespace.useList();
+  const { rootNamespace, rootVerified, loading: meshConfigLoading } = useMeshConfig();
+  // Only a selector in the confirmed root crosses namespaces, so only then are
+  // Pods read, and only the matching ones in the policy's own cluster. Hooks
+  // cannot be skipped, so any other policy asks its own namespace for a label
+  // no Pod carries: an empty answer that needs no cluster-wide access.
+  const rootSelector =
+    rootVerified &&
+    policy.metadata.namespace === rootNamespace &&
+    policy.attachmentKind === 'selector';
+  const podQuery = K8s.ResourceClasses.Pod.useList({
+    ...(policy.cluster ? { cluster: policy.cluster } : {}),
+    ...(rootSelector
+      ? { labelSelector: labelSelector(policy.selectorLabels) }
+      : { namespace: policy.metadata.namespace, labelSelector: NO_POD_SELECTOR }),
+  });
+  const [pods] = podQuery;
   // Accounts limited to their own namespaces cannot list them all, but can
   // usually read the policy's own, which is all a selector policy needs. It
   // is read from the policy's cluster, where the same name means that one.
@@ -42,7 +60,6 @@ export function useL7Coverage(policy: L7Subject) {
   });
   // A selector policy is enforced by whichever data plane its namespace uses.
   const injectors = useSidecarInjectors();
-  const { rootNamespace, rootVerified, loading: meshConfigLoading } = useMeshConfig();
 
   return resolveL7Coverage(policy, {
     ambientEnabled,
@@ -57,12 +74,15 @@ export function useL7Coverage(policy: L7Subject) {
       namespaceLoading ||
       (services === null && !servicesError) ||
       injectors.loading ||
-      meshConfigLoading,
+      meshConfigLoading ||
+      (rootSelector && listState(podQuery) === 'loading'),
     waypoints,
     gateways,
     gatewayUnknown,
     gatewayLoading,
     namespaces: namespaceList,
+    pods: pods as any,
+    podsComplete: listState(podQuery) === 'complete',
     services: servicesError ? null : services,
     injectors,
     rootNamespace,

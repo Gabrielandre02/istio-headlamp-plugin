@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { effectiveMtls, peerAuthenticationScope } from '../lib/peerAuthScope';
+import {
+  effectiveMtls,
+  namespaceWidePolicies,
+  peerAuthenticationScope,
+  peerAuthPrecedence,
+} from '../lib/peerAuthScope';
 
 const pa = (namespace: string, selectorLabels?: Record<string, string>) => ({
   metadata: { namespace },
@@ -70,6 +75,34 @@ describe('effectiveMtls', () => {
   const meshStrict = policy('mesh-strict', 'STRICT');
   const meshUnset = policy('mesh-unset', 'UNSET');
   const perApp = policy('per-app', 'STRICT', 'selector');
+
+  it('uses the oldest namespace-wide policy even when the API lists by name', () => {
+    const newer = {
+      ...nsStrict,
+      metadata: { creationTimestamp: '2025-01-01T00:00:00Z' },
+    };
+    const older = {
+      ...policy('b-permissive', 'PERMISSIVE'),
+      metadata: { creationTimestamp: '2024-01-01T00:00:00Z' },
+    };
+    expect(effectiveMtls(read(newer, older), root(read()))).toMatchObject({
+      source: 'namespace',
+      policy: older,
+    });
+    expect(namespaceWidePolicies(read(newer, older))).toEqual([older, newer]);
+  });
+
+  it('uses the oldest mesh-wide policy when the namespace has none', () => {
+    const newer = { ...meshStrict, metadata: { creationTimestamp: '2025-01-01T00:00:00Z' } };
+    const older = {
+      ...policy('b-permissive', 'PERMISSIVE'),
+      metadata: { creationTimestamp: '2024-01-01T00:00:00Z' },
+    };
+    expect(effectiveMtls(read(), root(read(newer, older)))).toMatchObject({
+      source: 'mesh',
+      policy: older,
+    });
+  });
 
   const read = (...items: P[]) => ({ items, state: 'complete' as const });
   const refused = { items: null, state: 'unreadable' as const };
@@ -188,5 +221,81 @@ describe('effectiveMtls', () => {
       policy: meshStrict,
       via: undefined,
     });
+  });
+});
+
+describe('peerAuthPrecedence', () => {
+  const wide = (name: string, created?: string) => ({
+    attachmentKind: 'namespace',
+    mtlsMode: 'STRICT',
+    metadata: { name, ...(created ? { creationTimestamp: created } : {}) },
+  });
+  const list = (...items: ReturnType<typeof wide>[]) => ({ items, state: 'complete' as const });
+  const older = wide('b', '2024-01-01T00:00:00Z');
+  const newer = wide('a', '2025-01-01T00:00:00Z');
+
+  it('says a newer duplicate is ignored for the older one', () => {
+    expect(peerAuthPrecedence(newer, list(newer, older))).toEqual({
+      state: 'ignored',
+      oldest: older,
+    });
+  });
+
+  it('says the oldest is in effect and names what it overrides', () => {
+    expect(peerAuthPrecedence(older, list(newer, older))).toEqual({
+      state: 'in-effect',
+      ignored: [newer],
+    });
+  });
+
+  it('does not judge while the other policies load or cannot be read', () => {
+    expect(peerAuthPrecedence(older, { items: null, state: 'loading' })).toEqual({
+      state: 'loading',
+    });
+    expect(peerAuthPrecedence(older, { items: [older], state: 'partial' })).toEqual({
+      state: 'unconfirmed',
+    });
+    expect(peerAuthPrecedence(older, { items: null, state: 'unreadable' })).toEqual({
+      state: 'unconfirmed',
+    });
+  });
+
+  it('leaves a workload-specific policy out of it', () => {
+    const selected = { ...older, attachmentKind: 'selector' };
+    expect(peerAuthPrecedence(selected, list(newer, older))).toEqual({ state: 'not-applicable' });
+  });
+});
+
+describe('namespaceWidePolicies order', () => {
+  const wide = (name: string, created?: string) => ({
+    attachmentKind: 'namespace',
+    metadata: { name, ...(created ? { creationTimestamp: created } : {}) },
+  });
+
+  // istiod breaks a tie in creation time by name.
+  it('orders policies created in the same second by name', () => {
+    const same = '2025-01-01T00:00:00Z';
+    expect(
+      namespaceWidePolicies({ items: [wide('b', same), wide('a', same)], state: 'complete' }).map(
+        p => p.metadata.name
+      )
+    ).toEqual(['a', 'b']);
+  });
+
+  // A comparator that returned 0 for a missing timestamp was not transitive,
+  // so the result depended on the input order.
+  it('puts a policy without a timestamp last, whatever the input order', () => {
+    const x = wide('x');
+    const y = wide('y', '2025-01-01T00:00:00Z');
+    const z = wide('z', '2024-01-01T00:00:00Z');
+    for (const items of [
+      [x, y, z],
+      [y, x, z],
+      [z, x, y],
+    ]) {
+      expect(namespaceWidePolicies({ items, state: 'complete' }).map(p => p.metadata.name)).toEqual(
+        ['z', 'y', 'x']
+      );
+    }
   });
 });
