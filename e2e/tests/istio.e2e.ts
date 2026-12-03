@@ -41,6 +41,11 @@ test('VirtualService detail renders the spec without the editor', async ({ page 
   await expect(page.getByText('VirtualService: reviews')).toBeVisible();
   await expect(page.getByText(/HTTP routes/)).toBeVisible();
   await expect(page.getByText('Full spec')).toBeVisible();
+  // The route table must use the match operator and show the share, not just raw weights.
+  await expect(page.getByText('header x-env exact: "canary"')).toBeVisible();
+  await expect(page.getByText('URI prefix: "/api/"')).toBeVisible();
+  await expect(page.getByText('90% share (weight 90)')).toBeVisible();
+  await expect(page.getByText('10% share (weight 10)')).toBeVisible();
 });
 
 test('DestinationRule detail renders traffic policy and subsets', async ({ page }) => {

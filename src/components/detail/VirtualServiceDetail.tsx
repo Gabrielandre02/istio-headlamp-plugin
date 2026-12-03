@@ -1,6 +1,8 @@
 import { SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Box, Chip, Typography } from '@mui/material';
 import { ReactNode } from 'react';
+import { describeHttpMatch, MatchContext } from '../../lib/virtualServiceMatch';
+import { describeDestinationShares } from '../../lib/virtualServiceWeights';
 import { describeExportTo } from '../../resources/base';
 import { VirtualService } from '../../resources/networking';
 import { HttpMatchRequest, HTTPRoute, HTTPRouteDestination, L4Route } from '../../resources/types';
@@ -18,12 +20,24 @@ export function virtualServiceHeaderInfo(vs: VirtualService): Row[] {
     },
     {
       name: 'Gateways',
-      value: vs.spec.gateways?.length ? <ChipList items={vs.spec.gateways} /> : 'mesh (default)',
+      // A delegate's own gateways are ignored: the root that delegates to it decides.
+      value: isDelegate(vs) ? (
+        'set by the root VirtualService (delegate)'
+      ) : vs.spec.gateways?.length ? (
+        <ChipList items={vs.spec.gateways} />
+      ) : (
+        'mesh (default)'
+      ),
       hideIfEmpty: false,
     },
     { name: 'Routes', value: `${vs.routeCount} (${describeRouteKinds(vs)})`, hideIfEmpty: false },
     { name: 'Export to', value: describeExportTo(vs.spec.exportTo) },
   ];
+}
+
+/** A delegate VirtualService has no hosts of its own; a root one routes to it. */
+function isDelegate(vs: VirtualService): boolean {
+  return !vs.spec.hosts?.length;
 }
 
 function describeRouteKinds(vs: VirtualService): string {
@@ -38,23 +52,7 @@ export function virtualServiceSections(vs: VirtualService): ReactNode[] {
   const ns = vs.metadata.namespace;
 
   return [
-    vs.spec.http?.length ? (
-      <SectionBox key="http" title={`HTTP routes (${vs.spec.http.length})`}>
-        <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-          Evaluated top to bottom; the first matching rule wins.
-        </Typography>
-        <SpecTable
-          items={vs.spec.http}
-          columns={[
-            { label: '#', render: (_r, i) => <Mono>{i}</Mono>, width: '3rem' },
-            { label: 'Name', render: r => <Mono>{r.name}</Mono> },
-            { label: 'Match', render: r => <MatchSummary match={r.match} /> },
-            { label: 'Destination', render: r => <DestinationSummary route={r} namespace={ns} /> },
-            { label: 'Resilience', render: r => <ResilienceSummary route={r} /> },
-          ]}
-        />
-      </SectionBox>
-    ) : null,
+    vs.spec.http?.length ? <HttpRoutesSection key="http" vs={vs} /> : null,
 
     vs.spec.tls?.length ? (
       <L4Section key="tls" title="TLS routes" routes={vs.spec.tls} namespace={ns} />
@@ -63,6 +61,43 @@ export function virtualServiceSections(vs: VirtualService): ReactNode[] {
       <L4Section key="tcp" title="TCP routes" routes={vs.spec.tcp} namespace={ns} />
     ) : null,
   ];
+}
+
+function HttpRoutesSection({ vs }: { vs: VirtualService }) {
+  // How a source selector reads depends on the proxy that builds the route,
+  // which the VirtualService's gateways decide; nothing is looked up in the cluster.
+  const context: MatchContext = { gateways: vs.spec.gateways, delegate: isDelegate(vs) };
+  const ns = vs.metadata.namespace;
+  const http = vs.spec.http ?? [];
+  return (
+    <SectionBox title={`HTTP routes (${http.length})`}>
+      <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+        Evaluated top to bottom; the first matching rule wins.
+        {context.delegate &&
+          ' As a delegate, these rules are merged into the root VirtualService that delegates to it, and its gateways decide which proxies read them.'}
+      </Typography>
+      <SpecTable
+        items={http}
+        columns={[
+          { label: '#', render: (_r, i) => <Mono>{i}</Mono>, width: '3rem' },
+          {
+            label: 'Name',
+            render: r => (
+              <Box sx={{ whiteSpace: 'nowrap' }}>
+                <Mono>{r.name}</Mono>
+              </Box>
+            ),
+          },
+          {
+            label: 'Match',
+            render: r => <MatchSummary match={r.match} context={context} />,
+          },
+          { label: 'Destination', render: r => <DestinationSummary route={r} namespace={ns} /> },
+          { label: 'Resilience', render: r => <ResilienceSummary route={r} /> },
+        ]}
+      />
+    </SectionBox>
+  );
 }
 
 function L4Section({
@@ -103,8 +138,8 @@ function L4Section({
   );
 }
 
-/** Condenses a match block into something scannable: `GET /api/*  header:x-env=canary`. */
-function MatchSummary({ match }: { match?: HttpMatchRequest[] }) {
+/** Condenses a match block without hiding predicates that this summary does not recognize. */
+function MatchSummary({ match, context }: { match?: HttpMatchRequest[]; context: MatchContext }) {
   if (!match || match.length === 0) {
     return (
       <Typography variant="body2" color="text.disabled">
@@ -115,24 +150,7 @@ function MatchSummary({ match }: { match?: HttpMatchRequest[] }) {
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
       {match.map((m, i) => {
-        const bits: string[] = [];
-        if (m.method) bits.push(Object.values(m.method)[0] as string);
-        if (m.uri) {
-          const [op, val] = Object.entries(m.uri)[0] ?? [];
-          bits.push(op === 'exact' ? String(val) : op === 'prefix' ? `${val}*` : `~${val}`);
-        }
-        if (m.authority) bits.push(`host=${Object.values(m.authority)[0]}`);
-        if (m.port) bits.push(`:${m.port}`);
-        Object.entries(m.headers ?? {}).forEach(([h, cond]) => {
-          bits.push(`${h}=${Object.values(cond)[0]}`);
-        });
-        if (m.sourceLabels) {
-          bits.push(
-            `from ${Object.entries(m.sourceLabels)
-              .map(([k, v]) => `${k}=${v}`)
-              .join(',')}`
-          );
-        }
+        const { conditions, unhandled, metadata, warnings } = describeHttpMatch(m, context);
         return (
           <Box key={i} sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.5, alignItems: 'center' }}>
             {i > 0 && (
@@ -140,21 +158,35 @@ function MatchSummary({ match }: { match?: HttpMatchRequest[] }) {
                 or
               </Typography>
             )}
-            {bits.length > 0 ? (
-              bits.map((b, j) => (
-                <Chip
-                  key={j}
-                  size="small"
-                  label={b}
-                  variant="outlined"
-                  sx={{ fontFamily: 'monospace' }}
-                />
-              ))
-            ) : (
+            {conditions.map((condition, j) => (
+              <Chip
+                key={j}
+                size="small"
+                label={condition}
+                variant="outlined"
+                sx={{ fontFamily: 'monospace' }}
+              />
+            ))}
+            {Object.keys(unhandled).length > 0 && (
+              <Box sx={{ maxWidth: 420 }}>
+                <InlineSpec value={unhandled} />
+              </Box>
+            )}
+            {conditions.length === 0 && Object.keys(unhandled).length === 0 && (
               <Typography variant="body2" color="text.disabled">
-                any
+                no conditions specified
               </Typography>
             )}
+            {metadata.map((item, j) => (
+              <Typography key={j} variant="caption" color="text.secondary">
+                {item}
+              </Typography>
+            ))}
+            {warnings.map((item, j) => (
+              <Typography key={`w${j}`} variant="caption" color="warning.main">
+                {item}
+              </Typography>
+            ))}
           </Box>
         );
       })}
@@ -194,30 +226,19 @@ function DestinationSummary({
       </Typography>
     );
   }
-  const total = route.route.reduce((sum, d) => sum + (d.weight ?? 0), 0);
+  const shares = describeDestinationShares(route.route);
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
       {route.route.map((d, i) => (
         <Box key={i} sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
-          {d.destination?.host && <HostLink host={d.destination.host} namespace={namespace} />}
-          {d.destination?.subset && (
+          {d?.destination?.host && <HostLink host={d.destination.host} namespace={namespace} />}
+          {d?.destination?.subset && (
             <Chip size="small" label={`subset: ${d.destination.subset}`} variant="outlined" />
           )}
-          {d.destination?.port?.number && <Mono>:{d.destination.port.number}</Mono>}
-          {d.weight !== undefined && (
-            <Chip
-              size="small"
-              color={total === 100 || route.route!.length === 1 ? 'default' : 'warning'}
-              label={`${d.weight}%`}
-            />
-          )}
+          {d?.destination?.port?.number && <Mono>:{d.destination.port.number}</Mono>}
+          <Chip size="small" label={shares[i]} />
         </Box>
       ))}
-      {route.route.length > 1 && total !== 100 && (
-        <Typography variant="caption" color="warning.main">
-          Weights total {total}, not 100.
-        </Typography>
-      )}
     </Box>
   );
 }
