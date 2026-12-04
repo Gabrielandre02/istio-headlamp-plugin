@@ -155,7 +155,9 @@ The plugin needs read access to:
 - **Optional:** ConfigMaps in that namespace, to find a custom mesh root namespace (falls back to the control-plane namespace). Without them, or when the per-revision mesh configs there name different roots, the root is unconfirmed: an ambient `AuthorizationPolicy` that may be mesh-wide is shown as "cannot determine" rather than judged for one namespace
 - **Optional:** MutatingWebhookConfigurations (cluster-scoped), to confirm that a sidecar injector selects a namespace. Without them, namespace labels alone decide sidecar mode, and the page says "sidecars, not verified"
 - **Optional:** ControlPlaneRevisions (`mesh.cloud.google.com`) in `istio-system`, to recognise a GKE managed control plane (if that read is denied and no istiod is found, the overview says it cannot determine the control plane)
-- **Optional:** `get` on `services/proxy` in the namespace of the Prometheus-compatible service set for the Traffic Map. Without it the map says it is not allowed to read Prometheus.
+- **Optional:** `get` on `services/proxy` in the namespace of each Prometheus-compatible service the Traffic Map tries: the one set for the cluster, the Prometheus plugin's, and the well-known ones found. Without it the map says it is not allowed to read Prometheus.
+- **Optional:** `get` on the Service `istio-system/prometheus`, for the Traffic Map to find Istio's Prometheus addon.
+- **Optional:** `list` on Services in all namespaces, for the Traffic Map to find the other well-known services. The request is narrowed by name and label, but RBAC cannot narrow a `list` that way: this is a cluster-wide Service `list`. Without it the map says it could not look and uses only the addresses set.
 
 Views that cannot read something say so rather than guessing.
 
@@ -251,10 +253,29 @@ from Istio's standard metrics: those of the selected namespaces, or of the whole
 cluster when none is selected. It works for ambient and sidecar workloads.
 
 It reads a Prometheus-compatible service (Prometheus, Thanos Query,
-VictoriaMetrics) that scrapes Istio, through the API server's service proxy. Set
-its address for each cluster in the plugin settings as
-`namespace/service:port/path`, for example `istio-system/prometheus:9090`. A
-refresh costs one query, aggregated in Prometheus; nothing refreshes by itself.
+VictoriaMetrics) that scrapes Istio, through the API server's service proxy. For
+each cluster, it uses, in this order:
+
+1. the address set for the cluster in this plugin's settings, as
+   `namespace/service:port/path`, for example `istio-system/prometheus:9090`;
+   when set, it is the only one tried;
+2. the address set in the [Headlamp Prometheus plugin](https://github.com/headlamp-k8s/plugins/tree/main/prometheus)
+   for the cluster, when it is not left to auto-detect;
+3. a well-known service: a Service labelled `headlamp-prometheus=true` (the label
+   the Prometheus plugin looks for), `istio-system/prometheus`,
+   `prometheus-operated`, or a Service labelled `app.kubernetes.io/name=prometheus`.
+   Thanos Query and VictoriaMetrics are not looked up, as they often hold the
+   metrics of several clusters and the map has no cluster filter: set their
+   address instead.
+
+A service is used only once a query shows it has the byte metrics the map reads.
+The Prometheus plugin's address and up to six services found are checked
+together, and the first in that order wins. The info icon next to Refresh says
+which service the map reads and why, and names the others with Istio metrics, as
+a team's own Prometheus may hold part of the traffic only. When none works, the
+map says what it tried. A service found is kept for the session, until a query
+to it fails; after a failure, opening the map again looks again. A refresh costs
+one query, aggregated in Prometheus; nothing refreshes by itself.
 
 The map opens on the traffic between namespaces. Selecting namespaces, or
 double-clicking one, shows their workloads and the workloads they talk to.
@@ -312,8 +333,9 @@ python3 scripts/capture-fixtures.py --context kind-istio-dev   # refresh fixture
 ```
 
 `e2e/` holds Playwright tests that load the built plugin into a real Headlamp and check the
-pages against the sample mesh: the Istio pages, the L7 enforcement warning, and the sections
-added to Headlamp's own Service and Namespace pages. `dev/dev.sh e2e` starts Headlamp in Docker
+pages against the sample mesh: the Istio pages, the L7 enforcement warning, the sections
+added to Headlamp's own Service and Namespace pages, and the Traffic Map finding Istio's
+Prometheus, or saying that an address set does not answer. `dev/dev.sh e2e` starts Headlamp in Docker
 on the local dev cluster and runs them; the **E2E** workflow does the same on every pull
 request that is ready for review. It does not run again on `main`, since a pull request can
 only merge once this check has passed on a branch that is up to date with `main`.

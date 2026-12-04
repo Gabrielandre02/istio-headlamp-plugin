@@ -41,7 +41,14 @@ import { ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Link as RouterLink, useHistory, useLocation } from 'react-router-dom';
 import { PrometheusState, usePrometheus } from '../lib/prometheus';
-import { endpointLabel, proxyPath } from '../lib/prometheusParse';
+import {
+  endpointLabel,
+  EndpointOrigin,
+  PrometheusEndpoint,
+  proxyPath,
+  Search,
+  searchText,
+} from '../lib/prometheusParse';
 import { SETTINGS_URL } from '../lib/settings';
 import {
   buildGraph,
@@ -165,14 +172,24 @@ function WindowChip({ value, onChange }: { value: Window; onChange: (w: Window) 
   );
 }
 
-const MISSING_TEXT: Record<Exclude<PrometheusState['state'], 'ok' | 'checking'>, string> = {
-  unset:
-    'The map reads Istio metrics from a Prometheus-compatible service: set its address for this cluster.',
+const MISSING_TEXT: Record<
+  Exclude<PrometheusState['state'], 'ok' | 'checking' | 'unset' | 'invalid'>,
+  string
+> = {
   empty:
     'Prometheus answers but has no Istio metrics. Check that it scrapes ztunnel or the sidecars.',
   forbidden: 'Not allowed to read Prometheus: this needs get on services/proxy in its namespace.',
   unreachable: 'Prometheus does not answer at this address.',
 };
+
+const ORIGIN_TEXT: Record<EndpointOrigin, string> = {
+  setting: 'set in this plugin',
+  'prometheus-plugin': "the Prometheus plugin's address",
+  detected: 'found in the cluster',
+};
+
+const source = (prom: { endpoint: PrometheusEndpoint; origin: EndpointOrigin }) =>
+  `${endpointLabel(prom.endpoint)} (${ORIGIN_TEXT[prom.origin]})`;
 
 const settingLink = (
   <Link component={RouterLink} to={SETTINGS_URL} color="inherit" underline="always">
@@ -180,14 +197,35 @@ const settingLink = (
   </Link>
 );
 
+/** Why no well-known Prometheus was found: none there, or the search could not finish. */
+function unsetText(search: Search): string {
+  const lead = 'The map reads Istio metrics from a Prometheus-compatible service. None is set';
+  if (search.denied) {
+    return `${lead}, and reading Services is not allowed, so no well-known one could be looked for: set its address.`;
+  }
+  if (search.failed) {
+    return `${lead}, and a Service read failed, so the search did not finish: set its address or try again.`;
+  }
+  return `${lead} for this cluster and no well-known one was found: set its address.`;
+}
+
 /** Which Prometheus the map reads, or why it reads none and what is needed. */
 function PrometheusStatus({ prom }: { prom: PrometheusState }) {
-  if (prom.state === 'checking') return <Loader title="Checking Prometheus" />;
+  if (prom.state === 'checking') return <Loader title="Looking for Prometheus" />;
   if (prom.state === 'ok') return null;
+  const text =
+    prom.state === 'invalid'
+      ? `The address set for this cluster, ${prom.address}, is not namespace/service:port ` +
+        'with an optional /path, so the map does not look for another one.'
+      : prom.state === 'unset'
+      ? `${unsetText(prom.search)} Tried: ${searchText(prom.search)}.`
+      : prom.search
+      ? `${MISSING_TEXT[prom.state]} Tried: ${searchText(prom.search)}; shown: ${source(prom)}.`
+      : `${MISSING_TEXT[prom.state]} Tried: ${source(prom)}.`;
   return (
     <SectionBox title="Traffic Map">
-      <Alert severity={prom.state === 'forbidden' ? 'error' : 'info'}>
-        {MISSING_TEXT[prom.state]} {settingLink}
+      <Alert severity={prom.state === 'forbidden' || prom.state === 'invalid' ? 'error' : 'info'}>
+        {text} {settingLink}
       </Alert>
     </SectionBox>
   );
@@ -196,12 +234,17 @@ function PrometheusStatus({ prom }: { prom: PrometheusState }) {
 /** Where the data comes from: an info icon, with a link to the setting. */
 function SourceInfo({ prom, ms }: { prom: PrometheusState; ms?: number }) {
   if (prom.state !== 'ok') return null;
-  const text = `Data: ${endpointLabel(prom.endpoint)}${ms ? `, read in ${ms} ms` : ''}.`;
+  const text = `Data: ${source(prom)}${ms ? `, read in ${ms} ms` : ''}.`;
+  const others = prom.others?.length
+    ? `Also with Istio metrics: ${prom.others.map(endpointLabel).join(', ')}. ` +
+      'If it holds only part of the traffic, set the right one.'
+    : '';
   return (
     <Tooltip
       title={
         <>
           <div>{text}</div>
+          {others && <div>{others}</div>}
           {settingLink}
         </>
       }

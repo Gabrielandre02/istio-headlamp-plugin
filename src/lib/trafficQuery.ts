@@ -23,7 +23,8 @@
  * the size of the cluster.
  */
 
-const BYTES = [
+/** The byte metrics the map reads; a Prometheus is used only once it has them. */
+export const BYTES = [
   'istio_tcp_sent_bytes_total',
   'istio_tcp_received_bytes_total',
   'istio_request_bytes_sum',

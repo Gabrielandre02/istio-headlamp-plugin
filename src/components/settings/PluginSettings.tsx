@@ -25,7 +25,9 @@ export function PluginSettings({
       <Typography variant="h6">Traffic Map</Typography>
       <Typography variant="body2" color="text.secondary">
         For each group of clusters, the namespace/service:port/path of a Prometheus-compatible
-        service with Istio metrics, read through the API server.
+        service with Istio metrics, read through the API server. A cluster without a row uses the
+        address of the Headlamp Prometheus plugin, else a well-known service found in the cluster
+        with Istio metrics.
       </Typography>
       {rows.map((row, i) => {
         const invalid = row.address.trim() !== '' && !parseAddress(row.address);

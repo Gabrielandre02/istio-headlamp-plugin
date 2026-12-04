@@ -1,6 +1,6 @@
 import { Utils } from '@kinvolk/headlamp-plugin/lib';
 import { useCallback, useEffect, useState } from 'react';
-import { promQuery } from '../lib/prometheus';
+import { forgetPrometheus, promQuery } from '../lib/prometheus';
 import { Flow, flowsFromResult } from '../lib/trafficParse';
 import { namespaceTrafficQuery, Window, workloadTrafficQuery } from '../lib/trafficQuery';
 
@@ -63,6 +63,8 @@ export function useTrafficData(
         cache.set(key, { at: Date.now(), data });
         setState(prev => (prev.key === key ? { key, data } : prev));
       } catch (e) {
+        // Not a refusal: the service may be gone, so the next open looks for it again.
+        if ((e as { status?: number }).status !== 403) forgetPrometheus(cluster);
         const error =
           (e as { status?: number }).status === 403
             ? 'Not allowed to read Prometheus through the API server (services/proxy)'

@@ -345,3 +345,52 @@ test('a Namespace page shows enrolment, waypoint and revision', async ({ page })
   await expect(section.getByText('shop-waypoint')).toBeVisible();
   await expect(section.getByText('default (no istio.io/rev label)')).toBeVisible();
 });
+
+/** Plugin settings, as Headlamp keeps them in localStorage, set before the page loads. */
+const withSettings = (page: Page, settings: object) =>
+  page.addInitScript(
+    s =>
+      localStorage.setItem(
+        'pluginConfigs',
+        JSON.stringify({ '@eottabom/istio-headlamp-plugin': s })
+      ),
+    settings
+  );
+
+// dev/kind-istio-ambient.sh installs Istio's Prometheus addon. Istio metrics show up
+// only once it has scraped some traffic, so the page is reloaded until they do: a
+// lookup that failed is not kept.
+test("the Traffic Map finds Istio's Prometheus without a setting", async ({ page }) => {
+  test.setTimeout(150_000);
+  await go(page, '/istio/traffic-map');
+  await expect(async () => {
+    await page.reload();
+    await expect(
+      page.getByLabel(/istio-system\/prometheus:9090 \(found in the cluster\)/)
+    ).toBeVisible({
+      timeout: 10_000,
+    });
+  }).toPass({ timeout: 120_000 });
+  await expect(page.getByText('shop', { exact: true }).first()).toBeVisible();
+});
+
+test('the Traffic Map says when the address set does not answer', async ({ page }) => {
+  await withSettings(page, {
+    prometheus: [{ clusters: [CLUSTER], address: 'istio-system/prometheus:9091' }],
+  });
+  await go(page, '/istio/traffic-map');
+  await expect(page.getByText('Prometheus does not answer at this address.')).toBeVisible();
+  await expect(
+    page.getByText(/Tried: istio-system\/prometheus:9091 \(set in this plugin\)/)
+  ).toBeVisible();
+});
+
+test('the Traffic Map says when the address set is not one', async ({ page }) => {
+  await withSettings(page, {
+    prometheus: [{ clusters: [CLUSTER], address: 'istio-system/prometheus' }],
+  });
+  await go(page, '/istio/traffic-map');
+  await expect(
+    page.getByText(/The address set for this cluster, istio-system\/prometheus, is not/)
+  ).toBeVisible();
+});
