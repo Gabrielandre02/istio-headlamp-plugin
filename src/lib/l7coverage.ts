@@ -62,7 +62,7 @@ export function useL7Coverage(policy: L7Subject) {
     ...scope,
   });
   // A selector policy is enforced by whichever data plane its namespace uses.
-  const injectors = useSidecarInjectors();
+  const injectors = useSidecarInjectors(policy.cluster);
 
   return resolveL7Coverage(policy, {
     ambientEnabled,

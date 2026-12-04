@@ -327,7 +327,7 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
 export function PodIstioSection({ resource }: { resource: KubeObject }) {
   const [namespaces] = K8s.ResourceClasses.Namespace.useList(clusterScope(resource.cluster));
   const ns = namespaceOf(resource, namespaces);
-  const injectors = useSidecarInjectors();
+  const injectors = useSidecarInjectors(resource.cluster);
 
   const state = podMeshState(resource, ns as any, injectors);
   const waypoint = resolveWaypoint(resource, ns as any);
@@ -454,7 +454,7 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
   } = useMeshConfig(resource.cluster);
   const rootPaQuery = PeerAuthentication.useList({ namespace: rootNamespace, ...cluster });
 
-  const injectors = useSidecarInjectors();
+  const injectors = useSidecarInjectors(resource.cluster);
 
   const state = namespaceMeshState(resource, injectors);
   const waypoint = resolveWaypoint(resource, resource);
