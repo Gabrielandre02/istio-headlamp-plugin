@@ -5,8 +5,11 @@ import {
   namespaceMeshState,
   namespaceOf,
   podMeshState,
+  policiesByWaypoint,
   proxyContainer,
   resolveWaypoint,
+  waypointCoverage,
+  waypointKey,
   workloadMeshState,
   workloadPods,
 } from '../lib/mesh';
@@ -742,5 +745,49 @@ describe('workloadMeshState', () => {
 
   it('has nothing to say about a workload without pods', () => {
     expect(workloadMeshState([], asObj(ns('legacy')))).toBeUndefined();
+  });
+});
+
+describe('waypoint coverage across clusters', () => {
+  // `istioctl waypoint apply` names every waypoint `waypoint`, so two selected
+  // clusters often both have default/waypoint.
+  const obj = (cluster: string, metadata: any, extra: any = {}) =>
+    ({ cluster, metadata, jsonData: { metadata }, ...extra } as any);
+  const useWaypoint = { 'istio.io/use-waypoint': 'waypoint' };
+  const namespaces = [
+    obj('a', { name: 'default' }),
+    obj('b', { name: 'default', labels: useWaypoint }),
+    obj('a', { name: 'shop' }),
+    obj('b', { name: 'shop', labels: useWaypoint }),
+  ];
+
+  it('counts a namespace only for the waypoint in its own cluster', () => {
+    const coverage = waypointCoverage(namespaces, []);
+    expect(coverage.get(waypointKey('b', 'default', 'waypoint'))?.namespaces).toEqual(['default']);
+    expect(coverage.get(waypointKey('a', 'default', 'waypoint'))).toBeUndefined();
+  });
+
+  it("reads a Service's namespace label from its own cluster", () => {
+    // A's shop has no label; B's does. A's Service without its own label is not enrolled.
+    const services = [
+      obj('a', { name: 'cart', namespace: 'shop' }),
+      obj('b', { name: 'cart', namespace: 'shop', labels: useWaypoint }),
+    ];
+    const coverage = waypointCoverage(namespaces, services);
+    expect(coverage.get(waypointKey('b', 'shop', 'waypoint'))?.services).toEqual([
+      { name: 'cart', namespace: 'shop', source: 'object' },
+    ]);
+    expect(coverage.get(waypointKey('a', 'shop', 'waypoint'))).toBeUndefined();
+  });
+
+  it('attaches a policy only to the waypoint in its own cluster', () => {
+    const policy = obj(
+      'b',
+      { name: 'deny', namespace: 'default' },
+      { targetRefs: [{ kind: 'Gateway', name: 'waypoint' }] }
+    );
+    const byWaypoint = policiesByWaypoint([policy]);
+    expect(byWaypoint.get(waypointKey('b', 'default', 'waypoint'))).toEqual([policy]);
+    expect(byWaypoint.get(waypointKey('a', 'default', 'waypoint'))).toBeUndefined();
   });
 });

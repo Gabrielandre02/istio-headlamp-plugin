@@ -369,6 +369,71 @@ export function namespaceOf(
 }
 
 /**
+ * A waypoint's key for {@link waypointCoverage} and {@link policiesByWaypoint}.
+ * `istioctl waypoint apply` names every waypoint `waypoint`, so with several
+ * clusters selected `default/waypoint` alone names more than one.
+ */
+export function waypointKey(cluster: string | undefined, namespace?: string, name?: string) {
+  return `${cluster ?? ''}/${namespace ?? ''}/${name ?? ''}`;
+}
+
+export interface WaypointCoverage {
+  services: Array<{ name: string; namespace: string; source: string }>;
+  namespaces: string[];
+}
+
+/**
+ * What each waypoint covers, by {@link waypointKey}: the namespaces whose label
+ * points at it, and the Services that point at it with their own label. A
+ * label only names a waypoint in its own cluster.
+ */
+export function waypointCoverage(
+  namespaces: KubeObject[] | null | undefined,
+  services: KubeObject[] | null | undefined
+): Map<string, WaypointCoverage> {
+  const map = new Map<string, WaypointCoverage>();
+  const entry = (k: string) => {
+    const e = map.get(k) ?? { services: [], namespaces: [] };
+    map.set(k, e);
+    return e;
+  };
+  (namespaces ?? []).forEach(ns => {
+    const binding = resolveWaypoint(ns, ns);
+    if (!binding.name || binding.disabled) return;
+    entry(
+      waypointKey(ns.cluster, binding.namespace ?? ns.metadata.name, binding.name)
+    ).namespaces.push(ns.metadata.name);
+  });
+  (services ?? []).forEach(svc => {
+    const binding = resolveWaypoint(svc, namespaceOf(svc, namespaces));
+    if (!binding.name || binding.disabled || binding.source !== 'object') return;
+    entry(
+      waypointKey(svc.cluster, binding.namespace ?? svc.metadata.namespace, binding.name)
+    ).services.push({
+      name: svc.metadata.name,
+      namespace: svc.metadata.namespace ?? '',
+      source: binding.source,
+    });
+  });
+  return map;
+}
+
+/** The policies that target each waypoint Gateway, by {@link waypointKey}. */
+export function policiesByWaypoint<
+  P extends KubeObject & { targetRefs: Array<{ kind?: string; name?: string; namespace?: string }> }
+>(policies: P[] | null | undefined): Map<string, P[]> {
+  const map = new Map<string, P[]>();
+  (policies ?? []).forEach(p => {
+    p.targetRefs.forEach(ref => {
+      if (ref.kind !== 'Gateway' || !ref.name) return;
+      const k = waypointKey(p.cluster, ref.namespace ?? p.metadata.namespace, ref.name);
+      map.set(k, [...(map.get(k) ?? []), p]);
+    });
+  });
+  return map;
+}
+
+/**
  * The live pods a workload runs: same namespace, labels matching
  * `spec.selector`. Evicted and completed pods are left out, they are in no
  * mesh any more and would skew the count.

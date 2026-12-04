@@ -1,7 +1,7 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { useMemo } from 'react';
-import { ListState, listState } from './access';
+import { clusterScope, ListState, listState } from './access';
 import {
   controlPlaneStatus,
   crdState,
@@ -142,33 +142,40 @@ export interface MeshStatus {
  * Deliberately derived from Deployments/DaemonSets rather than from istiod's
  * debug endpoints: those need port-forwarding and elevated RBAC, which most
  * Headlamp users viewing a production cluster will not have.
+ *
+ * With `cluster`, only that cluster is read: a ztunnel or waypoint in another
+ * selected cluster belongs to another mesh.
  */
-export function useMeshStatus(): MeshStatus {
-  const controlPlane = useControlPlaneNamespace();
+export function useMeshStatus(cluster?: string): MeshStatus {
+  const scope = clusterScope(cluster);
+  const controlPlane = useControlPlaneNamespace(cluster);
   const dataPlane = useMemo(
     () => dataPlaneNamespaces(controlPlane.namespace),
     [controlPlane.namespace]
   );
-  const deploymentQuery = Deployment.useList({ namespace: controlPlane.namespace });
+  const deploymentQuery = Deployment.useList({ namespace: controlPlane.namespace, ...scope });
   const [deployments] = deploymentQuery;
   const deploymentErrors = deploymentQuery.errors;
   // One namespace of the three can be forbidden while the others answer. The
   // tuple's error then holds only the first failure; `errors` names each
   // namespace that failed.
-  const daemonSetQuery = DaemonSet.useList({ namespace: dataPlane });
+  const daemonSetQuery = DaemonSet.useList({ namespace: dataPlane, ...scope });
   const [daemonSets] = daemonSetQuery;
   const daemonSetErrors = daemonSetQuery.errors;
-  const revisionQuery = ControlPlaneRevision.useList({ namespace: ISTIO_SYSTEM_NAMESPACE });
+  const revisionQuery = ControlPlaneRevision.useList({
+    namespace: ISTIO_SYSTEM_NAMESPACE,
+    ...scope,
+  });
   // A failed probe hands back a new empty array on every render, which would
   // defeat the memo below on every cluster that is not GKE.
   const revisions = revisionQuery.items?.length ? revisionQuery.items : NO_REVISIONS;
   // Shares react-query's cache with useIstioCrds.
-  const [crds, crdError] = CRD.useList();
+  const [crds, crdError] = CRD.useList(scope);
   const revisionCrd = crdState(crds, crdError, REVISION_CRD);
   // While Headlamp probes the apiVersions, the list is null with isLoading
   // false; calling that "not managed" flashed the "No istiod" warning.
   const lookup = managedLookup(revisionCrd, revisionQuery.items !== null, revisionQuery.errors);
-  const gatewayQuery = GatewayClass.useList();
+  const gatewayQuery = GatewayClass.useList(scope);
   const [gateways, gatewayError] = gatewayQuery;
   const gatewayListState = listState(gatewayQuery);
 

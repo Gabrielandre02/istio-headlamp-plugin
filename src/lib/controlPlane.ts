@@ -1,6 +1,6 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { useMemo } from 'react';
-import { listState } from './access';
+import { clusterScope, listState } from './access';
 import {
   controlPlaneNamespace,
   controlPlaneNamespaceKnown,
@@ -14,9 +14,9 @@ export * from './controlPlaneParse';
 /**
  * The namespace istiod runs in, found from its `app=istiod` label across the
  * cluster. Accounts that cannot list Deployments cluster-wide get
- * `istio-system`, as before.
+ * `istio-system`, as before. With `cluster`, only that cluster is read.
  */
-export function useControlPlaneNamespace(): {
+export function useControlPlaneNamespace(cluster?: string): {
   namespace: string;
   loading: boolean;
   unknown: boolean;
@@ -24,7 +24,10 @@ export function useControlPlaneNamespace(): {
   known: boolean;
   forbiddenNamespaces: string[];
 } {
-  const query = K8s.ResourceClasses.Deployment.useList({ labelSelector: ISTIOD_SELECTOR });
+  const query = K8s.ResourceClasses.Deployment.useList({
+    labelSelector: ISTIOD_SELECTOR,
+    ...clusterScope(cluster),
+  });
   const [istiods] = query;
   const lookup = listState(query);
 

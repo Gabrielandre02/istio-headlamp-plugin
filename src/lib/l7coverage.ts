@@ -1,5 +1,5 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
-import { listState } from './access';
+import { clusterScope, listState } from './access';
 import { useMeshStatus } from './detect';
 import { useSidecarInjectors } from './injection';
 import { L7Subject, resolveL7Coverage } from './l7decision';
@@ -15,6 +15,8 @@ export { resolveL7Coverage } from './l7decision';
  * Headlamp imports, so it can be tested against the failure cases.
  */
 export function useL7Coverage(policy: L7Subject) {
+  // The policy's own cluster: another selected cluster is another mesh.
+  const scope = clusterScope(policy.cluster);
   const {
     ambientEnabled,
     ztunnelUnknown,
@@ -24,9 +26,9 @@ export function useL7Coverage(policy: L7Subject) {
     gatewayUnknown,
     gatewayLoading,
     loading,
-  } = useMeshStatus();
-  const [namespaces, namespacesError] = K8s.ResourceClasses.Namespace.useList();
-  const { rootNamespace, rootVerified, loading: meshConfigLoading } = useMeshConfig();
+  } = useMeshStatus(policy.cluster);
+  const [namespaces, namespacesError] = K8s.ResourceClasses.Namespace.useList(scope);
+  const { rootNamespace, rootVerified, loading: meshConfigLoading } = useMeshConfig(policy.cluster);
   // Only a selector in the confirmed root crosses namespaces, so only then are
   // Pods read, and only the matching ones in the policy's own cluster. Hooks
   // cannot be skipped, so any other policy asks its own namespace for a label
@@ -36,7 +38,7 @@ export function useL7Coverage(policy: L7Subject) {
     policy.metadata.namespace === rootNamespace &&
     policy.attachmentKind === 'selector';
   const podQuery = K8s.ResourceClasses.Pod.useList({
-    ...(policy.cluster ? { cluster: policy.cluster } : {}),
+    ...scope,
     ...(rootSelector
       ? { labelSelector: labelSelector(policy.selectorLabels) }
       : { namespace: policy.metadata.namespace, labelSelector: NO_POD_SELECTOR }),
@@ -48,7 +50,7 @@ export function useL7Coverage(policy: L7Subject) {
   const policyNsQuery = K8s.ResourceClasses.Namespace.useGet(
     policy.metadata.namespace ?? '',
     undefined,
-    policy.cluster ? { cluster: policy.cluster } : undefined
+    scope
   );
   const [policyNs, policyNsError] = policyNsQuery;
   const namespaceList = namespacesError ? (policyNs ? [policyNs] : null) : namespaces;
@@ -57,6 +59,7 @@ export function useL7Coverage(policy: L7Subject) {
     (Boolean(namespacesError) && policyNs === null && !policyNsError);
   const [services, servicesError] = K8s.ResourceClasses.Service.useList({
     namespace: policy.metadata.namespace,
+    ...scope,
   });
   // A selector policy is enforced by whichever data plane its namespace uses.
   const injectors = useSidecarInjectors();

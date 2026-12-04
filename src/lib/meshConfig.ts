@@ -1,6 +1,6 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { useMemo } from 'react';
-import { listState } from './access';
+import { clusterScope, listState } from './access';
 import { useControlPlaneNamespace } from './controlPlane';
 import {
   MeshDefaultConfig,
@@ -47,13 +47,17 @@ export interface MeshConfigResult {
   rootVerified: boolean;
 }
 
-export function useMeshConfig(): MeshConfigResult {
+/** With `cluster`, the mesh config of that cluster only. */
+export function useMeshConfig(cluster?: string): MeshConfigResult {
   const {
     namespace,
     loading: namespaceLoading,
     known: namespaceKnown,
-  } = useControlPlaneNamespace();
-  const configMapQuery = K8s.ResourceClasses.ConfigMap.useList({ namespace });
+  } = useControlPlaneNamespace(cluster);
+  const configMapQuery = K8s.ResourceClasses.ConfigMap.useList({
+    namespace,
+    ...clusterScope(cluster),
+  });
   const [configMaps, error] = configMapQuery;
   const configMapState = listState(configMapQuery);
   const rootVerified = !namespaceLoading && namespaceKnown && configMapState === 'complete';

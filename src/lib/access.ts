@@ -9,6 +9,14 @@
  * so "none" is true.
  */
 
+/**
+ * `useList` options for one cluster. Without them a list reads every cluster
+ * selected in the URL, and the same names there belong to other meshes.
+ */
+export function clusterScope(cluster?: string): { cluster?: string } {
+  return cluster ? { cluster } : {};
+}
+
 /** True when an API error is a permission problem rather than a missing resource. */
 export function isForbidden(error: unknown): boolean {
   return statusOf(error) === 403;

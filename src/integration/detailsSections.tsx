@@ -5,12 +5,18 @@ import { Alert, Box, Chip, Typography } from '@mui/material';
 import { useMemo } from 'react';
 import { EnumChip, MeshBadge } from '../components/common/Badges';
 import { Mono, SpecTable } from '../components/detail/Table';
-import { isIncomplete, ListState, listState } from '../lib/access';
+import { clusterScope, isIncomplete, ListState, listState } from '../lib/access';
 import { useMeshStatus } from '../lib/detect';
 import { hostMatchesService } from '../lib/host';
 import { useSidecarInjectors } from '../lib/injection';
 import { REVISION, SIDECAR_INJECTION, USE_WAYPOINT } from '../lib/labels';
-import { namespaceMeshState, podMeshState, proxyContainer, resolveWaypoint } from '../lib/mesh';
+import {
+  namespaceMeshState,
+  namespaceOf,
+  podMeshState,
+  proxyContainer,
+  resolveWaypoint,
+} from '../lib/mesh';
 import { useMeshConfig } from '../lib/meshConfig';
 import { EffectiveMtls, effectiveMtls, namespaceWidePolicies } from '../lib/peerAuthScope';
 import { policiesForService, WaypointUse, waypointUse } from '../lib/servicePolicies';
@@ -32,6 +38,7 @@ function istioRoute(resource: IstioObject) {
   return {
     routeName: detailRouteName(cls.urlSegment),
     params: { namespace: resource.metadata.namespace, name: resource.metadata.name },
+    activeCluster: resource.cluster,
   };
 }
 
@@ -124,12 +131,15 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
   const name = resource.metadata.name;
   const namespace = resource.metadata.namespace ?? '';
 
-  const vsQuery = VirtualService.useList();
-  const drQuery = DestinationRule.useList();
-  const seQuery = ServiceEntry.useList();
-  // Cluster-wide: mesh-wide policies sit in the root namespace, and a waypoint
-  // policy sits wherever the waypoint does.
-  const apQuery = AuthorizationPolicy.useList();
+  // The Service's own cluster: with several selected, the same names exist in
+  // each, and config from another cluster configures another mesh.
+  const scope = clusterScope(resource.cluster);
+  const vsQuery = VirtualService.useList(scope);
+  const drQuery = DestinationRule.useList(scope);
+  const seQuery = ServiceEntry.useList(scope);
+  // Every namespace: mesh-wide policies sit in the root namespace, and a
+  // waypoint policy sits wherever the waypoint does.
+  const apQuery = AuthorizationPolicy.useList(scope);
   const [virtualServices] = vsQuery;
   const [destinationRules] = drQuery;
   const [serviceEntries] = seQuery;
@@ -140,14 +150,14 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
     se: listState(seQuery),
     ap: listState(apQuery),
   };
-  const [namespaces] = K8s.ResourceClasses.Namespace.useList();
-  const { rootNamespace, rootVerified, loading: meshConfigLoading } = useMeshConfig();
+  const [namespaces] = K8s.ResourceClasses.Namespace.useList(scope);
+  const {
+    rootNamespace,
+    rootVerified,
+    loading: meshConfigLoading,
+  } = useMeshConfig(resource.cluster);
   const confirmedRoot = rootVerified ? rootNamespace : '';
-
-  // The Service's own cluster: with several selected, the same names exist in each.
-  const sameCluster = (o: { cluster?: string }) =>
-    !resource.cluster || !o.cluster || o.cluster === resource.cluster;
-  const ns = (namespaces ?? []).find(n => n.metadata.name === namespace && sameCluster(n)) ?? null;
+  const ns = namespaceOf(resource, namespaces);
   const waypoint = resolveWaypoint(resource, ns as any);
   const waypointNamespace = waypoint.namespace ?? namespace;
   const usesWaypoint = Boolean(waypoint.name && !waypoint.disabled);
@@ -156,14 +166,11 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
   const gatewayQuery = K8s.ResourceClasses.Gateway.useList({
     namespace: waypointNamespace,
     fieldSelector: `metadata.name=${usesWaypoint ? waypoint.name : '-'}`,
-    ...(resource.cluster ? { cluster: resource.cluster } : {}),
+    ...scope,
   });
   const gatewayState = listState(gatewayQuery);
   const waypointGateway = (gatewayQuery.items ?? []).find(
-    g =>
-      g.metadata.name === waypoint.name &&
-      g.metadata.namespace === waypointNamespace &&
-      sameCluster(g)
+    g => g.metadata.name === waypoint.name && g.metadata.namespace === waypointNamespace
   );
   const use: WaypointUse | undefined = !usesWaypoint
     ? undefined
@@ -177,23 +184,16 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
   const unknown = waypointUnknown(resource, namespaces, ns);
 
   const matched = useMemo(() => {
-    // Config from another selected cluster configures another mesh.
-    const vs = (virtualServices ?? []).filter(
-      v =>
-        sameCluster(v) &&
-        (v.spec.hosts ?? []).some(h => hostMatchesService(h, name, namespace, v.metadata.namespace))
+    const vs = (virtualServices ?? []).filter(v =>
+      (v.spec.hosts ?? []).some(h => hostMatchesService(h, name, namespace, v.metadata.namespace))
     );
-    const dr = (destinationRules ?? []).filter(
-      d =>
-        sameCluster(d) &&
-        (d.host ? hostMatchesService(d.host, name, namespace, d.metadata.namespace) : false)
+    const dr = (destinationRules ?? []).filter(d =>
+      d.host ? hostMatchesService(d.host, name, namespace, d.metadata.namespace) : false
     );
-    const se = (serviceEntries ?? []).filter(
-      s =>
-        sameCluster(s) &&
-        (s.spec.hosts ?? []).some(h => hostMatchesService(h, name, namespace, s.metadata.namespace))
+    const se = (serviceEntries ?? []).filter(s =>
+      (s.spec.hosts ?? []).some(h => hostMatchesService(h, name, namespace, s.metadata.namespace))
     );
-    const ap = policiesForService((policies ?? []).filter(sameCluster), {
+    const ap = policiesForService(policies ?? [], {
       name,
       namespace,
       rootNamespace: confirmedRoot,
@@ -287,6 +287,7 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
                 <Link
                   routeName="gateway"
                   params={{ name: waypoint.name, namespace: waypoint.namespace ?? namespace }}
+                  activeCluster={resource.cluster}
                 >
                   <Mono>{waypoint.name}</Mono>
                 </Link>
@@ -324,9 +325,8 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
 }
 
 export function PodIstioSection({ resource }: { resource: KubeObject }) {
-  const namespace = resource.metadata.namespace ?? '';
-  const [namespaces] = K8s.ResourceClasses.Namespace.useList();
-  const ns = (namespaces ?? []).find(n => n.metadata.name === namespace) ?? null;
+  const [namespaces] = K8s.ResourceClasses.Namespace.useList(clusterScope(resource.cluster));
+  const ns = namespaceOf(resource, namespaces);
   const injectors = useSidecarInjectors();
 
   const state = podMeshState(resource, ns as any, injectors);
@@ -442,12 +442,16 @@ function MtlsValue({
 
 export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
   const name = resource.metadata.name;
-  const { ambientEnabled } = useMeshStatus();
+  const { ambientEnabled } = useMeshStatus(resource.cluster);
   // This namespace's cluster only: the same namespace in another selected
   // cluster is another mesh, with its own policies.
-  const cluster = resource.cluster ? { cluster: resource.cluster } : {};
+  const cluster = clusterScope(resource.cluster);
   const paQuery = PeerAuthentication.useList({ namespace: name, ...cluster });
-  const { rootNamespace, rootVerified, loading: meshConfigLoading } = useMeshConfig();
+  const {
+    rootNamespace,
+    rootVerified,
+    loading: meshConfigLoading,
+  } = useMeshConfig(resource.cluster);
   const rootPaQuery = PeerAuthentication.useList({ namespace: rootNamespace, ...cluster });
 
   const injectors = useSidecarInjectors();
