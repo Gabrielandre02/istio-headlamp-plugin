@@ -1,5 +1,19 @@
 # Contributing
 
+## Before starting work
+
+To avoid duplicated work and keep development aligned with the project's direction:
+
+- Discuss the proposed change in an issue before starting implementation.
+- Wait for maintainer confirmation before working on an issue, even if it is already open.
+- Focus on one open pull request at a time unless otherwise agreed with the maintainer.
+- Avoid opening dependent or stacked pull requests without prior discussion.
+- Keep pull requests focused on the agreed scope.
+
+Pull requests submitted without prior discussion may be closed at the maintainer's discretion.
+
+We appreciate contributions, but coordination is important to keep the project maintainable and avoid unnecessary review overhead.
+
 ## Commits
 
 - One change per pull request. PRs are squash-merged, so the PR title becomes the commit on `main`. Write it as `<type>: <description>`, under 72 characters.
