@@ -40,7 +40,7 @@ function ClusterOverview({ cluster }: { cluster?: string }) {
   const status = useMeshStatus(cluster);
   const { crds } = useIstioCrds(cluster);
   const [namespaces] = K8s.ResourceClasses.Namespace.useList(clusterScope(cluster));
-  const injectors = useSidecarInjectors();
+  const injectors = useSidecarInjectors(cluster);
 
   const enrolment = useMemo(() => {
     const rows = (namespaces ?? []).map(ns => ({

@@ -1,5 +1,6 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { Link, SectionBox, SectionHeader } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
+import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { Alert, Box, Chip, Typography } from '@mui/material';
 import { Fragment, useMemo } from 'react';
 import { ChipList } from '../components/common/SpecSection';
@@ -132,7 +133,7 @@ function ClusterWaypoints({ cluster }: { cluster?: string }) {
     };
   });
 
-  const label = (w: any) => `${w.metadata.namespace}/${w.metadata.name}`;
+  const label = (w: KubeObject) => `${w.metadata.namespace}/${w.metadata.name}`;
 
   // Only a waypoint whose enrolments could all be read can be called orphaned.
   const orphaned =
