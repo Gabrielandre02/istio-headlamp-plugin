@@ -115,6 +115,13 @@ export interface MeshStatus {
   /** Whether the control plane is still being checked. */
   controlPlaneLoading: boolean;
   /**
+   * How far the istiod Deployment list can be trusted. `loading` until it
+   * answers: while Headlamp probes the apiVersions the list is null with
+   * isLoading false, so `controlPlaneLoading` alone lets an empty `istiod`
+   * through, which reads as an unknown version.
+   */
+  istiodListState: ListState;
+  /**
    * A missing control plane could not be confirmed because Deployment or
    * ControlPlaneRevision access was denied.
    */
@@ -171,6 +178,7 @@ export function useMeshStatus(): MeshStatus {
   const gatewayQuery = GatewayClass.useList();
   const [gateways, gatewayError] = gatewayQuery;
   const gatewayListState = listState(gatewayQuery);
+  const istiodListState = listState(deploymentQuery);
 
   return useMemo(() => {
     const istiod = (deployments ?? []).filter(isIstiod);
@@ -196,6 +204,7 @@ export function useMeshStatus(): MeshStatus {
       istiod,
       managed,
       controlPlaneLoading: controlPlaneState.loading,
+      istiodListState,
       controlPlaneUnknown: controlPlaneState.unknown,
       managedUnknown: controlPlaneState.managedUnknown,
       controlPlaneForbiddenNamespaces: [
@@ -235,6 +244,7 @@ export function useMeshStatus(): MeshStatus {
     gatewayError,
     gatewayQuery.isLoading,
     gatewayListState,
+    istiodListState,
   ]);
 }
 

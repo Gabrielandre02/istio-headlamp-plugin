@@ -3,8 +3,27 @@ import { Link, SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents'
 import { Box, Chip, IconButton, InputAdornment, TextField, Typography } from '@mui/material';
 import { ReactNode, useState } from 'react';
 import { listState } from '../../lib/access';
-import { attachmentKind, normaliseTargetRefs, ruleMatches } from '../../lib/analyze';
-import { useL7Coverage } from '../../lib/l7coverage';
+import {
+  attachmentKind,
+  ignoredTrustDomainEffects,
+  normaliseTargetRefs,
+  ruleMatches,
+  trustDomainUse,
+  usesTrustDomains,
+  ztunnelTrustDomainGaps,
+} from '../../lib/analyze';
+import { istiodVersion } from '../../lib/controlPlaneParse';
+import { useMeshStatus } from '../../lib/detect';
+import {
+  DEFAULT_TOKEN_LOCATIONS,
+  jwksSource,
+  NO_UPSTREAM_OUTPUT,
+  spaceDelimitedClaims,
+  tokenLocations,
+  upstreamOutputs,
+} from '../../lib/jwtRule';
+import { istiodTrustDomainSupport, useL7Coverage } from '../../lib/l7coverage';
+import { DRY_RUN_ANNOTATION, isDryRun } from '../../lib/l7decision';
 import { ambientPodsNote, enforcementLabel, sidecarSummary } from '../../lib/l7label';
 import { WAYPOINT_FOR } from '../../lib/labels';
 import { useMeshConfig } from '../../lib/meshConfig';
@@ -42,8 +61,112 @@ export function authorizationPolicyHeaderInfo(ap: AuthorizationPolicy): Row[] {
 export function authorizationPolicySections(ap: AuthorizationPolicy): ReactNode[] {
   return [
     <L7Check key="l7" policy={ap} />,
+    <TrustDomainCheck key="trust-domains" policy={ap} />,
     <RulesSection key="rules" rules={ap.spec.rules} action={ap.action} />,
   ];
+}
+
+/**
+ * What the proxies do with the policy's trust domains, for the istiod version
+ * the cluster runs. Nothing for a dry-run policy, which ztunnel does not get by
+ * default, nor for one ztunnel never gets (targetRef, AUDIT, CUSTOM). Nothing
+ * while istiod is still being read: an empty list then is no unreadable version.
+ */
+function TrustDomainCheck({ policy }: { policy: AuthorizationPolicy }) {
+  const { istiod, controlPlaneLoading, istiodListState } = useMeshStatus();
+  const action = policy.action;
+  const rules = policy.spec.rules;
+  if (
+    controlPlaneLoading ||
+    istiodListState === 'loading' ||
+    isDryRun(policy.metadata.annotations?.[DRY_RUN_ANNOTATION]) ||
+    policy.attachmentKind === 'targetRef' ||
+    (action !== 'ALLOW' && action !== 'DENY') ||
+    !usesTrustDomains(rules)
+  ) {
+    return null;
+  }
+  const support = istiodTrustDomainSupport(istiod);
+  const version = istiodVersion(istiod);
+  const fixed = 'istiod 1.30.9, 1.31.5 and 1.32.1';
+  const list = (indexes: number[]) => indexes.map(i => `rules[${i}]`).join(', ');
+
+  if (support === 'ignored') {
+    return (
+      <ConfigWarning severity="error" title="No proxy enforces these trust domains">
+        <Typography variant="body2">
+          istiod {version} reads trust domains for no proxy: sidecars and waypoints get them from
+          1.30.2 and 1.31.0, and ztunnel from {fixed} (GHSA-2crx-44xc-8wq7). It{' '}
+          {ignoredTrustDomainEffects(action, rules).join(', and it ')}. Moving the policy to a
+          waypoint does not change this.
+        </Typography>
+      </ConfigWarning>
+    );
+  }
+  if (support === 'unpatched') {
+    const use = trustDomainUse(rules);
+    const effects = [
+      use.source &&
+        `leaves trustDomains and notTrustDomains out of what it sends ztunnel, so ${
+          action === 'ALLOW'
+            ? 'an ALLOW rule admits any trust domain'
+            : 'a DENY rule does not check them'
+        }`,
+      use.condition && 'sends source.trustDomain as an HTTP attribute, which ztunnel cannot check',
+    ].filter(Boolean);
+    return (
+      <ConfigWarning severity="error" title="ztunnel does not enforce these trust domains">
+        <Typography variant="body2">
+          istiod {version} predates the fix in {fixed} (GHSA-2crx-44xc-8wq7). In ambient mode it{' '}
+          {effects.join(', and it ')}. Sidecars and waypoints read them.
+        </Typography>
+      </ConfigWarning>
+    );
+  }
+  const gaps =
+    support === 'patched' ? ztunnelTrustDomainGaps(action, policy.attachmentKind, rules) : null;
+  if (support === 'unknown') {
+    return (
+      <ConfigWarning severity="warning" title="Trust domain support is unconfirmed">
+        <Typography variant="body2">
+          In ambient mode, ztunnel enforces trust domains only with {fixed} or later
+          (GHSA-2crx-44xc-8wq7); before, it ignores <Mono>trustDomains</Mono> and{' '}
+          <Mono>notTrustDomains</Mono> and treats <Mono>source.trustDomain</Mono> as HTTP. Sidecars
+          and waypoints read them only from istiod 1.30.2 and 1.31.0. The istiod version could not
+          be read, or the istiods in this cluster differ.
+        </Typography>
+      </ConfigWarning>
+    );
+  }
+  if (!gaps) return null;
+  return (
+    <ConfigWarning severity="warning" title="ztunnel cannot enforce some trust domains as written">
+      <Typography variant="body2">
+        In ambient mode, istiod turns trust domains into principal matches for ztunnel. It can do
+        that only for <Mono>*</Mono>, an exact trust domain or one trailing wildcard, and next to{' '}
+        <Mono>principals</Mono> only when they are exact and in one of the trust domains. Not
+        expressible: {gaps.paths.join(', ')}.{' '}
+        {gaps.effect === 'omitted'
+          ? `In this ALLOW policy, ztunnel omits ${list(
+              gaps.changed
+            )}, which allows less than written.`
+          : [
+              gaps.changed.length
+                ? `In this DENY policy, ztunnel matches ${list(
+                    gaps.changed
+                  )} against any peer identity, or without the trust domains, which denies more than written.`
+                : '',
+              gaps.inert.length
+                ? `${list(gaps.inert)} match${
+                    gaps.inert.length === 1 ? 'es' : ''
+                  } nothing at ztunnel in any case.`
+                : '',
+            ]
+              .filter(Boolean)
+              .join(' ')}
+      </Typography>
+    </ConfigWarning>
+  );
 }
 
 /** Shows where the policy is enforced, or why its attachment cannot be confirmed. */
@@ -248,7 +371,7 @@ function L7Check({ policy }: { policy: AuthorizationPolicy }) {
       Attach the policy to a waypoint with <Mono>targetRefs</Mono>, pointing at the waypoint Gateway
       or at a Service enrolled with one. A <Mono>selector</Mono> cannot do this: only a targetRef
       puts a policy on a waypoint. Otherwise restrict the policy to L4 attributes (ports,
-      principals, namespaces, IP blocks).
+      principals, namespaces, service accounts, IP blocks).
     </Typography>
   );
   const rules = (indexes: number[]) => indexes.map(i => `rules[${i}]`).join(', ');
@@ -663,25 +786,36 @@ export function requestAuthenticationSections(ra: RequestAuthentication): ReactN
           { label: 'Audiences', render: r => <ChipList items={r.audiences} /> },
           {
             label: 'JWKS',
-            render: r => <Mono>{r.jwksUri ?? (r.jwks ? '(inline)' : undefined)}</Mono>,
+            render: r => {
+              const { source, notes } = jwksSource(r);
+              return (
+                <>
+                  <Mono>{source}</Mono>
+                  {notes.map(note => (
+                    <Typography
+                      key={note}
+                      variant="caption"
+                      color="text.secondary"
+                      sx={{ display: 'block' }}
+                    >
+                      {note}
+                    </Typography>
+                  ))}
+                </>
+              );
+            },
           },
           {
             label: 'Token from',
-            render: r => (
-              <ChipList
-                items={[
-                  ...(r.fromHeaders ?? []).map(
-                    h => `header ${h.name}${h.prefix ? ` (${h.prefix})` : ''}`
-                  ),
-                  ...(r.fromParams ?? []).map(p => `param ${p}`),
-                ]}
-                emptyText="Authorization: Bearer (default)"
-              />
-            ),
+            render: r => <ChipList items={tokenLocations(r)} emptyText={DEFAULT_TOKEN_LOCATIONS} />,
           },
           {
-            label: 'Forward original',
-            render: r => <Mono>{String(r.forwardOriginalToken ?? false)}</Mono>,
+            label: 'Passed upstream',
+            render: r => <ChipList items={upstreamOutputs(r)} emptyText={NO_UPSTREAM_OUTPUT} />,
+          },
+          {
+            label: 'Space-delimited claims',
+            render: r => <ChipList items={spaceDelimitedClaims(r)} />,
           },
         ]}
       />

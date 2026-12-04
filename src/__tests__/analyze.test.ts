@@ -5,6 +5,7 @@ import {
   authorizationOperationsBrief,
   collectDestinationHosts,
   describeExportTo,
+  ignoredTrustDomainEffects,
   l7Requirements,
   loadBalancerName,
   normaliseTargetRefs,
@@ -15,7 +16,11 @@ import {
   serviceEntryPortSummary,
   serviceEntrySelector,
   serviceEntryWarning,
+  trustDomainSupport,
+  trustDomainUse,
+  unsupportedTrustDomains,
   ztunnelRules,
+  ztunnelTrustDomainGaps,
 } from '../lib/analyze';
 import {
   ENVOYFILTER_VERSIONS,
@@ -418,6 +423,17 @@ describe('rule search', () => {
     expect(ruleMatches(rule, 'legacy')).toBe(true);
   });
 
+  it('finds a rule by service account or trust domain', () => {
+    const scoped = {
+      from: [
+        { source: { serviceAccounts: ['shop/frontend'] } },
+        { source: { namespaces: ['ops'], notTrustDomains: ['partner.example'] } },
+      ],
+    };
+    expect(ruleMatches(scoped, 'frontend')).toBe(true);
+    expect(ruleMatches(scoped, 'partner.example')).toBe(true);
+  });
+
   it('does not match a value the rule never mentions', () => {
     expect(ruleMatches(rule, 'POST')).toBe(false);
   });
@@ -464,6 +480,241 @@ describe('L7 classification follows what istiod gives ztunnel', () => {
     expect(l7Requirements([{ from: [{ source: { serviceAccounts: ['shop/reviews'] } }] }])).toEqual(
       []
     );
+  });
+});
+
+describe('trust domains at ztunnel (istiod 1.30.9, 1.31.5, 1.32.1)', () => {
+  it('keeps trust domain fields and the source.trustDomain key out of L7', () => {
+    expect(
+      l7Requirements([
+        {
+          from: [{ source: { trustDomains: ['a.example'], notTrustDomains: ['b.example'] } }],
+          when: [{ key: 'source.trustDomain', values: ['a.example'] }],
+        },
+      ])
+    ).toEqual([]);
+  });
+
+  // Expected values come from a transliteration of istiod 1.30.9's
+  // applyTrustDomains and handleRule, run on the same inputs.
+  const td = (source: Record<string, string[]>) => ({ from: [{ source }] });
+  it.each([
+    ['an exact trust domain', td({ trustDomains: ['example.com'] }), []],
+    ['any trust domain', td({ trustDomains: ['*'] }), []],
+    ['a trailing wildcard', td({ trustDomains: ['example*'] }), []],
+    [
+      'a leading wildcard',
+      td({ trustDomains: ['*.example.com'] }),
+      ['from[0].source.trustDomains'],
+    ],
+    ['a wildcard inside', td({ trustDomains: ['ex*mple.com'] }), ['from[0].source.trustDomains']],
+    [
+      'a trailing wildcard after /',
+      td({ trustDomains: ['a/b*'] }),
+      ['from[0].source.trustDomains'],
+    ],
+    [
+      'one inexpressible value among others',
+      td({ trustDomains: ['example.com', '*.other'] }),
+      ['from[0].source.trustDomains'],
+    ],
+    [
+      'an exact principal in the trust domain',
+      td({ principals: ['example.com/ns/a/sa/b'], trustDomains: ['example.com'] }),
+      [],
+    ],
+    [
+      'no principal in the trust domain',
+      td({ principals: ['other.com/ns/a/sa/b'], trustDomains: ['example.com'] }),
+      ['from[0].source.trustDomains'],
+    ],
+    [
+      'one of several principals in the trust domain',
+      td({
+        principals: ['other.com/ns/a/sa/b', 'example.com/ns/a/sa/c'],
+        trustDomains: ['example.com'],
+      }),
+      [],
+    ],
+    [
+      'a wildcard principal',
+      td({ principals: ['example.com/ns/a/*'], trustDomains: ['example.com'] }),
+      ['from[0].source.trustDomains'],
+    ],
+    [
+      'principal * next to trust domain *',
+      td({ principals: ['*'], trustDomains: ['*'] }),
+      ['from[0].source.trustDomains'],
+    ],
+    ['notTrustDomains it can express', td({ notTrustDomains: ['example.com', '*'] }), []],
+    [
+      'notTrustDomains with a leading wildcard',
+      td({ notTrustDomains: ['*.example.com'] }),
+      ['from[0].source.notTrustDomains'],
+    ],
+  ])('%s', (_name, rule, expected) => {
+    expect(unsupportedTrustDomains(rule)).toEqual(expected);
+  });
+
+  it('checks every source and the source.trustDomain condition', () => {
+    expect(
+      unsupportedTrustDomains({
+        from: [
+          { source: { trustDomains: ['*.a'] } },
+          { source: { notTrustDomains: ['b'] } },
+          { source: { notTrustDomains: ['*.c'] } },
+        ],
+        when: [
+          { key: 'source.trustDomain', values: ['x'] },
+          { key: 'source.trustDomain', notValues: ['*.y'] },
+          { key: 'source.namespace', values: ['*.z'] },
+        ],
+      })
+    ).toEqual(['from[0].source.trustDomains', 'from[2].source.notTrustDomains', 'when[1]']);
+  });
+
+  it('enforces an expressible trust domain at ztunnel like any L4 field', () => {
+    const rule = td({ namespaces: ['shop'], trustDomains: ['example.com'] });
+    expect(ztunnelRules('ALLOW', [rule])).toMatchObject([
+      { http: false, matches: true, broadens: false },
+    ]);
+    expect(
+      ztunnelRules('DENY', [{ when: [{ key: 'source.trustDomain', values: ['example.com'] }] }])
+    ).toMatchObject([{ http: false, matches: true, broadens: false }]);
+  });
+
+  it('omits an inexpressible ALLOW rule and widens a DENY one', () => {
+    const rule = td({ namespaces: ['shop'], trustDomains: ['*.example.com'] });
+    expect(ztunnelRules('ALLOW', [rule])).toMatchObject([{ http: false, matches: false }]);
+    expect(ztunnelRules('DENY', [rule])).toMatchObject([{ matches: true, broadens: true }]);
+  });
+
+  it('says where ztunnel gets the policy and what it loses', () => {
+    const rules = [td({ namespaces: ['shop'] }), td({ trustDomains: ['*.example.com'] })];
+    expect(ztunnelTrustDomainGaps('ALLOW', 'selector', rules)).toEqual({
+      paths: ['rules[1].from[0].source.trustDomains'],
+      effect: 'omitted',
+      changed: [1],
+      inert: [],
+    });
+    expect(ztunnelTrustDomainGaps(undefined, 'namespace', rules)?.effect).toBe('omitted');
+    expect(ztunnelTrustDomainGaps('DENY', 'namespace', rules)?.effect).toBe('broader');
+    // ztunnel never gets a targetRef policy, nor AUDIT or CUSTOM.
+    expect(ztunnelTrustDomainGaps('DENY', 'targetRef', rules)).toBeNull();
+    expect(ztunnelTrustDomainGaps('AUDIT', 'namespace', rules)).toBeNull();
+    expect(ztunnelTrustDomainGaps('DENY', 'namespace', [rules[0]])).toBeNull();
+  });
+});
+
+describe('trust domains at ztunnel by istiod version', () => {
+  it.each([
+    [['1.30.9'], 'patched'],
+    [['1.30.9-distroless', '1.31.5'], 'patched'],
+    [['1.32.1'], 'patched'],
+    [['1.33.0'], 'patched'],
+    // Sidecars and waypoints read them from 1.30.2 and 1.31.0, ztunnel not yet.
+    [['1.30.2'], 'unpatched'],
+    [['1.30.8'], 'unpatched'],
+    [['1.31.0'], 'unpatched'],
+    [['1.31.4'], 'unpatched'],
+    [['1.32.0'], 'unpatched'],
+    [['1.32.0-rc.2'], 'unpatched'],
+    // Before 1.30.2 no proxy reads them.
+    [['1.30.0'], 'ignored'],
+    [['1.30.1-distroless'], 'ignored'],
+    [['1.29.8'], 'ignored'],
+    [['1.28.3'], 'ignored'],
+    [['1.30.9', '1.30.1'], 'unknown'],
+    [['1.30.2', '1.30.1'], 'unknown'],
+    [['latest'], 'unknown'],
+    [[undefined], 'unknown'],
+    [[], 'unknown'],
+  ])('reads %j as %s', (tags, expected) => {
+    expect(trustDomainSupport(tags as Array<string | undefined>)).toBe(expected);
+  });
+
+  it('says what an istiod that reads them for no proxy does with each use', () => {
+    const tdSource = (source: Record<string, string[]>) => ({ from: [{ source }] });
+    expect(
+      ignoredTrustDomainEffects('ALLOW', [
+        tdSource({ trustDomains: ['other.example'], namespaces: ['shop'] }),
+      ])
+    ).toEqual([
+      "drops trustDomains and notTrustDomains and checks the source's other fields alone, so an ALLOW rule admits any trust domain",
+    ]);
+    expect(
+      ignoredTrustDomainEffects('DENY', [
+        tdSource({ notTrustDomains: ['cluster.local'], namespaces: ['legacy'] }),
+        { when: [{ key: 'source.trustDomain', values: ['evil.example'] }] },
+      ])
+    ).toEqual([
+      "drops trustDomains and notTrustDomains and checks the source's other fields alone, so a DENY rule denies whatever the trust domain",
+      'drops every rule with a source.trustDomain condition, so the policy denies less than written',
+    ]);
+    // The 1.30.1 webhook refuses such a source; no reading of one is claimed.
+    expect(ignoredTrustDomainEffects('ALLOW', [tdSource({ trustDomains: ['a.example'] })])).toEqual(
+      [
+        'refuses, in its validation webhook, a source that sets only trust domains; what a proxy makes of one stored anyway is unconfirmed',
+      ]
+    );
+    expect(
+      ignoredTrustDomainEffects('ALLOW', [
+        { when: [{ key: 'source.trustDomain', values: ['a.example'] }] },
+      ])
+    ).toEqual([
+      'drops every rule with a source.trustDomain condition, so the policy allows less than written',
+    ]);
+    expect(ignoredTrustDomainEffects('ALLOW', [null as any, { from: [null as any] }])).toEqual([]);
+  });
+
+  const tdCondition = (values: string[]) => ({
+    when: [{ key: 'source.trustDomain', values }],
+  });
+
+  it('treats source.trustDomain as HTTP for an unpatched istiod', () => {
+    expect(ztunnelRules('ALLOW', [tdCondition(['example.com'])], 'unpatched')).toMatchObject([
+      { http: true, matches: false },
+    ]);
+    expect(ztunnelRules('ALLOW', [tdCondition(['example.com'])], 'patched')).toMatchObject([
+      { http: false, matches: true },
+    ]);
+  });
+
+  it('drops the source fields for an unpatched istiod, which widens a DENY rule', () => {
+    const rule = { from: [{ source: { namespaces: ['shop'], notTrustDomains: ['a.example'] } }] };
+    expect(ztunnelRules('DENY', [rule], 'unpatched')).toMatchObject([
+      { http: false, matches: true, broadens: true },
+    ]);
+    expect(ztunnelRules('DENY', [rule], 'patched')).toMatchObject([
+      { matches: true, broadens: false },
+    ]);
+  });
+
+  it('says where a policy restricts trust domains', () => {
+    expect(trustDomainUse([tdCondition(['a'])])).toEqual({ source: false, condition: true });
+    expect(
+      trustDomainUse([{ from: [{ source: { trustDomains: ['a'] } }] }, tdCondition(['b'])])
+    ).toEqual({ source: true, condition: true });
+    expect(trustDomainUse([{ from: [{ source: { namespaces: ['a'] } }] }])).toEqual({
+      source: false,
+      condition: false,
+    });
+  });
+
+  // A DENY rule whose `to` keeps only paths matches nothing at ztunnel, so its
+  // inexpressible trust domain cannot make it deny more.
+  it('does not claim a DENY rule denies more when it matches nothing at ztunnel', () => {
+    const inert = { to: [{ operation: { paths: ['/admin'] } }], ...tdCondition(['*.example.com']) };
+    const live = {
+      from: [{ source: { namespaces: ['shop'] } }],
+      ...tdCondition(['*.example.com']),
+    };
+    expect(ztunnelTrustDomainGaps('DENY', 'selector', [inert, live])).toEqual({
+      paths: ['rules[0].when[0]', 'rules[1].when[0]'],
+      effect: 'broader',
+      changed: [1],
+      inert: [0],
+    });
   });
 });
 

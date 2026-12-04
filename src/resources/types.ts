@@ -229,8 +229,13 @@ export interface JwtRule {
   jwks?: string;
   fromHeaders?: Array<{ name?: string; prefix?: string }>;
   fromParams?: string[];
+  fromCookies?: string[];
   outputPayloadToHeader?: string;
   forwardOriginalToken?: boolean;
+  outputClaimToHeaders?: Array<{ header?: string; claim?: string }>;
+  /** JWKS fetch timeout, a duration such as `10s`. */
+  timeout?: string;
+  spaceDelimitedClaims?: string[];
   [k: string]: unknown;
 }
 
@@ -247,6 +252,11 @@ export interface AuthorizationSource {
   notRemoteIpBlocks?: string[];
   serviceAccounts?: string[];
   notServiceAccounts?: string[];
+  /** Istio 1.30 and later; see TRUST_DOMAIN_NOTE in lib/authzRule.ts for where it is enforced. */
+  trustDomains?: string[];
+  notTrustDomains?: string[];
+  /** Fields a later Istio may add. */
+  [k: string]: unknown;
 }
 
 export interface AuthorizationOperation {
@@ -258,6 +268,7 @@ export interface AuthorizationOperation {
   notMethods?: string[];
   paths?: string[];
   notPaths?: string[];
+  [k: string]: unknown;
 }
 
 export interface AuthorizationCondition {

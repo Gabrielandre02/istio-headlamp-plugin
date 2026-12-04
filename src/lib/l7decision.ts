@@ -1,5 +1,5 @@
 import { AuthorizationRule } from '../resources/types';
-import { ztunnelRules } from './analyze';
+import { trustDomainConditionPaths, TrustDomainSupport, ztunnelRules } from './analyze';
 import { InjectorState } from './injectionParse';
 import { AMBIENT_REDIRECTION, WAYPOINT_FOR } from './labels';
 import {
@@ -226,6 +226,11 @@ export interface L7Inputs {
    * Unset means confirmed, for callers that know the root.
    */
   rootVerified?: boolean;
+  /**
+   * Which proxies the cluster's istiod hands trust domains to
+   * ({@link trustDomainSupport}). Unset counts as `unknown`.
+   */
+  trustDomainSupport?: TrustDomainSupport;
 }
 
 interface GatewayStatus {
@@ -308,7 +313,7 @@ function selectorCoverage(
     }
     if (inputs.ambientUnknown) return unconfirmed();
     if (!inputs.ambientEnabled) return { state: 'sidecar', requirements, scope: 'mesh' };
-    return ztunnelVerdict(policy, requirements, action, reason, 'mesh');
+    return ztunnelVerdict(policy, requirements, action, reason, 'mesh', support(inputs));
   }
 
   // With several clusters selected the same name can exist in each, and only
@@ -346,7 +351,7 @@ function selectorCoverage(
           reason: `namespace ${policyNs} is labelled for ambient mode, but no ztunnel was found`,
         };
       }
-      return ztunnelVerdict(policy, requirements, action, reason);
+      return ztunnelVerdict(policy, requirements, action, reason, undefined, support(inputs));
     case 'unknown':
       return {
         state: 'unknown',
@@ -454,7 +459,14 @@ function rootSelectorCoverage(
       reason: 'matching Pods appear ambient, but no ztunnel was found',
     };
   }
-  const ambientCoverage = ztunnelVerdict(policy, requirements, action, reason, 'mesh');
+  const ambientCoverage = ztunnelVerdict(
+    policy,
+    requirements,
+    action,
+    reason,
+    'mesh',
+    support(inputs)
+  );
   if (!envoyPods && !outsidePods && !skippedPods) return ambientCoverage;
   return { state: 'selected', requirements, ...counts, ambientCoverage };
 }
@@ -478,19 +490,38 @@ function ambientUnconfirmed(inputs: L7Inputs, requirements: string[]): L7Coverag
   };
 }
 
+const support = (inputs: L7Inputs): TrustDomainSupport => inputs.trustDomainSupport ?? 'unknown';
+
 /** What ztunnel makes of a policy, given its action and rules. */
 function ztunnelVerdict(
   policy: L7Subject,
   requirements: string[],
   action: string,
   reason: string,
-  scope?: 'mesh'
+  scope: 'mesh' | undefined,
+  support: TrustDomainSupport
 ): L7Coverage {
   if (action !== 'ALLOW' && action !== 'DENY') {
     return { state: 'ztunnel-unsupported', requirements, reason, action, scope };
   }
+  // ztunnel reads source.trustDomain only from a patched istiod; before, it is
+  // an HTTP attribute there. Without the version, either answer is a guess.
+  // An istiod that reads it for no proxy drops the rule at ztunnel as an
+  // unpatched one does, so the two share the rules below.
+  if (support === 'unknown' && trustDomainConditionPaths(policy.spec?.rules).length > 0) {
+    return {
+      state: 'unknown',
+      requirements,
+      reason:
+        'ztunnel reads source.trustDomain only with istiod 1.30.9, 1.31.5, 1.32.1 or later, and the istiod version could not be read',
+    };
+  }
   // An ALLOW or DENY policy with no L7 attributes never gets here: it is L4.
-  const rules = ztunnelRules(action, policy.spec?.rules);
+  const rules = ztunnelRules(
+    action,
+    policy.spec?.rules,
+    support === 'patched' ? 'patched' : 'unpatched'
+  );
   const http = rules.filter(r => r.http);
   if (action === 'ALLOW') {
     return {
@@ -543,7 +574,14 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
     services,
   } = inputs;
 
-  const requirements = policy.l7Requirements;
+  // Unless istiod is known to be patched, source.trustDomain may be an HTTP
+  // attribute for ztunnel, so it counts as one: from 1.30.2 sidecars and
+  // waypoints read it. Before that no proxy does, so a waypoint would not help
+  // and it is no L7 requirement; the trust domain warning says what happens.
+  const requirements =
+    support(inputs) === 'patched' || support(inputs) === 'ignored'
+      ? policy.l7Requirements
+      : [...policy.l7Requirements, ...trustDomainConditionPaths(policy.spec?.rules)];
   // Sidecars and waypoints only log a dry-run policy's decision. ztunnel does
   // not get it unless a feature flag is on, and before 1.29 a ztunnel that
   // does get it may enforce it; neither is readable here, so say only that the

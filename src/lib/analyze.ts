@@ -105,6 +105,92 @@ export const L4_SOURCE_FIELDS: ReadonlySet<string> = new Set([
   'notServiceAccounts',
 ]);
 
+/**
+ * Trust domain attributes. They are never HTTP, but which proxies enforce them
+ * depends on the istiod version ({@link trustDomainSupport}):
+ *  - before 1.30.2 (and 1.31.0), istiod reads them for no proxy: the sidecar and
+ *    waypoint model (`New` in pilot/pkg/security/authz/model/model.go) has no
+ *    case for them;
+ *  - before 1.30.9, 1.31.5 and 1.32.1, istiod leaves the source fields out of
+ *    what it sends ztunnel, which then ignores them, and treats
+ *    `source.trustDomain` as an HTTP key
+ *    (https://github.com/istio/istio/security/advisories/GHSA-2crx-44xc-8wq7);
+ *  - from those versions, istiod turns them into principal matches, for the
+ *    shapes {@link unsupportedTrustDomains} lists as expressible.
+ * They count as L4 here, as on a patched istiod, and the AuthorizationPolicy
+ * page says what an older one does with them.
+ */
+export const TRUST_DOMAIN_SOURCE_FIELDS: ReadonlySet<string> = new Set([
+  'trustDomains',
+  'notTrustDomains',
+]);
+export const TRUST_DOMAIN_CONDITION_KEY = 'source.trustDomain';
+
+/**
+ * Which proxies istiod hands trust domains to:
+ *  - `patched` (1.30.9, 1.31.5, 1.32.1 and later): every proxy, ztunnel included
+ *    (GHSA-2crx-44xc-8wq7);
+ *  - `unpatched` (1.30.2 to 1.30.8, 1.31.0 to 1.31.4, 1.32.0): sidecars and
+ *    waypoints, but not ztunnel;
+ *  - `ignored` (before 1.30.2): none. Measured on Istio 1.30.1 at a sidecar:
+ *    `trustDomains` and `notTrustDomains` vanish from the RBAC filter, leaving
+ *    the source's other fields, and a rule with a `source.trustDomain`
+ *    condition is skipped as "unknown attribute" (`authzmodel.New` fails and
+ *    the builder moves on), in ALLOW and DENY policies alike;
+ *  - `unknown` when an istiod image tag cannot be read or the istiods disagree.
+ */
+export type TrustDomainSupport = 'patched' | 'unpatched' | 'ignored' | 'unknown';
+
+const FIRST_PATCHED: Record<number, number> = { 30: 9, 31: 5, 32: 1 };
+
+function tagSupport(tag: string | undefined): TrustDomainSupport {
+  const m = tag?.match(/^v?(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return 'unknown';
+  const [major, minor, patch] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (major !== 1) return major > 1 ? 'patched' : 'ignored';
+  if (minor > 32) return 'patched';
+  // The sidecar and waypoint model reads trust domains from 1.30.2 and 1.31.0.
+  if (minor < 30 || (minor === 30 && patch < 2)) return 'ignored';
+  return patch >= FIRST_PATCHED[minor] ? 'patched' : 'unpatched';
+}
+
+/** One verdict for the image tags of every istiod in the cluster. */
+export function trustDomainSupport(tags: Array<string | undefined>): TrustDomainSupport {
+  if (tags.length === 0) return 'unknown';
+  const verdicts = new Set(tags.map(tagSupport));
+  return verdicts.size === 1 ? [...verdicts][0] : 'unknown';
+}
+
+/** Paths of the `source.trustDomain` conditions, as {@link l7Requirements} writes them. */
+export function trustDomainConditionPaths(rules: AuthorizationRule[] | undefined): string[] {
+  return (rules ?? []).flatMap((rule, ri) =>
+    (rule?.when ?? []).flatMap((cond, ci) =>
+      cond?.key === TRUST_DOMAIN_CONDITION_KEY
+        ? [`rules[${ri}].when[${ci}].key = ${TRUST_DOMAIN_CONDITION_KEY}`]
+        : []
+    )
+  );
+}
+
+/** Where the rules restrict the peer's trust domain: in a source, a condition, or both. */
+export function trustDomainUse(rules: AuthorizationRule[] | undefined): {
+  source: boolean;
+  condition: boolean;
+} {
+  return {
+    source: (rules ?? []).some(rule =>
+      (rule?.from ?? []).some(f => hasTrustDomainFields(f?.source))
+    ),
+    condition: trustDomainConditionPaths(rules).length > 0,
+  };
+}
+
+/** Whether any rule restricts the peer's trust domain, in a source or a condition. */
+export function usesTrustDomains(rules: AuthorizationRule[] | undefined): boolean {
+  const use = trustDomainUse(rules);
+  return use.source || use.condition;
+}
+
 /** `when` keys ztunnel enforces; `remote.ip`, `request.*` and the rest are HTTP. */
 export const L4_CONDITION_KEYS: ReadonlySet<string> = new Set([
   'source.ip',
@@ -140,13 +226,17 @@ export function l7Requirements(rules: AuthorizationRule[] | undefined): string[]
     });
     rule.when?.forEach((cond, ci) => {
       const key = cond.key ?? '';
-      if (key && !L4_CONDITION_KEYS.has(key)) {
+      if (key && !L4_CONDITION_KEYS.has(key) && key !== TRUST_DOMAIN_CONDITION_KEY) {
         found.push(`rules[${ri}].when[${ci}].key = ${key}`);
       }
     });
     rule.from?.forEach((from, fi) => {
       Object.entries((from.source ?? {}) as Record<string, unknown>).forEach(([field, value]) => {
-        if (nonEmpty(value) && !L4_SOURCE_FIELDS.has(field)) {
+        if (
+          nonEmpty(value) &&
+          !L4_SOURCE_FIELDS.has(field) &&
+          !TRUST_DOMAIN_SOURCE_FIELDS.has(field)
+        ) {
           found.push(`rules[${ri}].from[${fi}].source.${field}${SOURCE_NOTES[field] ?? ''}`);
         }
       });
@@ -187,6 +277,102 @@ export interface ZtunnelRule {
 
 type EntryKind = 'l4' | 'mixed' | 'l7' | 'empty';
 
+const L4_SOURCE_AND_TRUST_DOMAIN: ReadonlySet<string> = new Set([
+  ...L4_SOURCE_FIELDS,
+  ...TRUST_DOMAIN_SOURCE_FIELDS,
+]);
+
+/**
+ * Whether a patched istiod can turn a trust domain into a principal match
+ * (`trustDomainsToPrincipalMatches`): `*`, an exact trust domain, or one
+ * trailing wildcard in a value without `/`.
+ */
+function expressibleTrustDomain(td: string): boolean {
+  if (td === '*') return true;
+  const trailing = td.endsWith('*');
+  if ((trailing ? td.slice(0, -1) : td).includes('*')) return false;
+  return !(trailing && td.includes('/'));
+}
+
+/** The principal prefix a trust domain becomes, or `*` for any identity. */
+function trustDomainPrefix(td: string): string {
+  if (td === '*') return '*';
+  return td.endsWith('*') ? td.slice(0, -1) : `${td}/`;
+}
+
+const isExactPrincipal = (p: string) => p !== '*' && !p.startsWith('*') && !p.endsWith('*');
+
+const strings = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
+
+/**
+ * Paths of the trust domain restrictions in `rule` that a patched istiod cannot
+ * send ztunnel as written (`applyTrustDomains` and `handleRule` in
+ * pilot/pkg/serviceregistry/ambient/authorization.go, 1.30.9): a value it
+ * cannot express, or `trustDomains` next to `principals` unless every principal
+ * is exact and one of them is in one of the trust domains. Trust domain aliases
+ * are not read here.
+ */
+export function unsupportedTrustDomains(rule: AuthorizationRule): string[] {
+  const found: string[] = [];
+  rule.from?.forEach((from, fi) => {
+    const source = (from?.source ?? {}) as Record<string, unknown>;
+    const path = `from[${fi}].source`;
+    const tds = strings(source.trustDomains);
+    if (tds.length) {
+      const principals = strings(source.principals);
+      const ok =
+        tds.every(expressibleTrustDomain) &&
+        (principals.length === 0 ||
+          (principals.every(isExactPrincipal) &&
+            principals.some(p =>
+              tds.some(td => trustDomainPrefix(td) === '*' || p.startsWith(trustDomainPrefix(td)))
+            )));
+      if (!ok) found.push(`${path}.trustDomains`);
+    }
+    if (!strings(source.notTrustDomains).every(expressibleTrustDomain)) {
+      found.push(`${path}.notTrustDomains`);
+    }
+  });
+  rule.when?.forEach((cond, ci) => {
+    if (cond?.key !== TRUST_DOMAIN_CONDITION_KEY) return;
+    const values = [...strings(cond.values), ...strings(cond.notValues)];
+    if (!values.every(expressibleTrustDomain)) found.push(`when[${ci}]`);
+  });
+  return found;
+}
+
+/**
+ * The trust domain restrictions a patched istiod cannot hand ztunnel as written,
+ * and the rules that changes there: an ALLOW policy loses them, and a DENY
+ * policy's rules match more, unless the rule matches nothing at ztunnel anyway
+ * (`inert`, say a `to` clause with only paths). Null when ztunnel never gets the
+ * policy (a targetRef, or an action other than ALLOW and DENY) or nothing is
+ * affected.
+ */
+export function ztunnelTrustDomainGaps(
+  action: string | undefined,
+  attachment: 'targetRef' | 'selector' | 'namespace',
+  rules: AuthorizationRule[] | undefined
+): { paths: string[]; effect: 'omitted' | 'broader'; changed: number[]; inert: number[] } | null {
+  const act = action ?? 'ALLOW';
+  if (attachment === 'targetRef' || (act !== 'ALLOW' && act !== 'DENY')) return null;
+  const list = rules ?? [];
+  const affected = list.flatMap((rule, i) => (unsupportedTrustDomains(rule).length ? [i] : []));
+  if (!affected.length) return null;
+  const paths = affected.flatMap(i =>
+    unsupportedTrustDomains(list[i]).map(path => `rules[${i}].${path}`)
+  );
+  if (act === 'ALLOW') return { paths, effect: 'omitted', changed: affected, inert: [] };
+  const verdicts = ztunnelRules('DENY', list);
+  return {
+    paths,
+    effect: 'broader',
+    changed: affected.filter(i => verdicts[i].matches),
+    inert: affected.filter(i => !verdicts[i].matches),
+  };
+}
+
 /** What istiod keeps of one to/from entry: its L4 attributes, if any. */
 function entryKind(fields: unknown, l4: ReadonlySet<string>): EntryKind {
   const set = Object.entries((fields ?? {}) as Record<string, unknown>).filter(([, v]) =>
@@ -211,11 +397,26 @@ function entryKind(fields: unknown, l4: ReadonlySet<string>): EntryKind {
  */
 export function ztunnelRules(
   action: string | undefined,
-  rules: AuthorizationRule[] | undefined
+  rules: AuthorizationRule[] | undefined,
+  /**
+   * How istiod hands trust domains to ztunnel. An `unpatched` one leaves the
+   * source fields out and sends `source.trustDomain` as an HTTP attribute.
+   */
+  support: 'patched' | 'unpatched' = 'patched'
 ): ZtunnelRule[] {
+  const patched = support === 'patched';
   return (rules ?? []).map((rule, index) => {
-    const http = l7Requirements([rule]).length > 0;
-    if (http && (action ?? 'ALLOW') === 'ALLOW') {
+    const http =
+      l7Requirements([rule]).length > 0 ||
+      (!patched && trustDomainConditionPaths([rule]).length > 0);
+    // A trust domain restriction a patched istiod cannot express: it omits the
+    // rule from an ALLOW policy, and in a DENY policy replaces or drops it,
+    // which only widens what the rule matches. An unpatched one drops the
+    // source fields outright, which widens the rule the same way.
+    const widened = patched
+      ? unsupportedTrustDomains(rule).length > 0
+      : (rule.from ?? []).some(f => hasTrustDomainFields(f?.source));
+    if ((http || (patched && widened)) && (action ?? 'ALLOW') === 'ALLOW') {
       return { index, http, matches: false, broadens: false, drops: false, matchesAll: false };
     }
 
@@ -224,11 +425,19 @@ export function ztunnelRules(
       entryClauses.push(rule.to.map(t => entryKind(t.operation, L4_OPERATION_FIELDS)));
     }
     if (rule.from?.length) {
-      entryClauses.push(rule.from.map(f => entryKind(f.source, L4_SOURCE_FIELDS)));
+      entryClauses.push(
+        rule.from.map(f =>
+          patched
+            ? entryKind(f.source, L4_SOURCE_AND_TRUST_DOMAIN)
+            : entryKind(withoutTrustDomains(f.source), L4_SOURCE_FIELDS)
+        )
+      );
     }
     const conditionsHold = (rule.when ?? []).every(
       cond =>
-        L4_CONDITION_KEYS.has(cond.key ?? '') && (nonEmpty(cond.values) || nonEmpty(cond.notValues))
+        (L4_CONDITION_KEYS.has(cond.key ?? '') ||
+          (patched && cond.key === TRUST_DOMAIN_CONDITION_KEY)) &&
+        (nonEmpty(cond.values) || nonEmpty(cond.notValues))
     );
     const matches =
       conditionsHold &&
@@ -238,11 +447,64 @@ export function ztunnelRules(
       index,
       http,
       matches,
-      broadens: matches && entries.includes('mixed'),
+      broadens: matches && (entries.includes('mixed') || widened),
       drops: matches && entries.includes('l7'),
       matchesAll: entryClauses.length === 0 && !rule.when?.length,
     };
   });
+}
+
+function hasTrustDomainFields(source: unknown): boolean {
+  const s = (source ?? {}) as Record<string, unknown>;
+  return [...TRUST_DOMAIN_SOURCE_FIELDS].some(field => nonEmpty(s[field]));
+}
+
+/** A source as an unpatched istiod sends it to ztunnel: without trust domains. */
+function withoutTrustDomains(source: unknown): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries((source ?? {}) as Record<string, unknown>).filter(
+      ([field]) => !TRUST_DOMAIN_SOURCE_FIELDS.has(field)
+    )
+  );
+}
+
+/**
+ * What an istiod that reads trust domains for no proxy (`ignored` in
+ * {@link TrustDomainSupport}) does with the policy, one clause per way the
+ * rules use them. Measured on Istio 1.30.1 at a sidecar: the source fields
+ * vanish and the source's other fields still apply, and a rule with a
+ * `source.trustDomain` condition is skipped ("unknown attribute"). ztunnel,
+ * which gets neither, does the same
+ * (https://github.com/istio/istio/security/advisories/GHSA-2crx-44xc-8wq7).
+ * A source that sets only trust domains is refused by that version's
+ * validation webhook; one stored without it is not described, as no proxy's
+ * reading of it was measured.
+ */
+export function ignoredTrustDomainEffects(
+  action: string | undefined,
+  rules: AuthorizationRule[] | undefined
+): string[] {
+  const sources = (rules ?? [])
+    .flatMap(rule => rule?.from ?? [])
+    .map(f => f?.source)
+    .filter(hasTrustDomainFields);
+  const alone = sources.filter(source =>
+    Object.values(withoutTrustDomains(source)).every(value => !nonEmpty(value))
+  );
+  return [
+    sources.length > alone.length &&
+      `drops trustDomains and notTrustDomains and checks the source's other fields alone, so ${
+        action === 'DENY'
+          ? 'a DENY rule denies whatever the trust domain'
+          : 'an ALLOW rule admits any trust domain'
+      }`,
+    alone.length > 0 &&
+      'refuses, in its validation webhook, a source that sets only trust domains; what a proxy makes of one stored anyway is unconfirmed',
+    trustDomainConditionPaths(rules).length > 0 &&
+      `drops every rule with a source.trustDomain condition, so the policy ${
+        action === 'DENY' ? 'denies' : 'allows'
+      } less than written`,
+  ].filter((effect): effect is string => Boolean(effect));
 }
 
 /**
@@ -340,6 +602,8 @@ export function ruleSearchTerms(rule: AuthorizationRule): string[] {
     push(s.notRemoteIpBlocks);
     push(s.serviceAccounts);
     push(s.notServiceAccounts);
+    push(s.trustDomains);
+    push(s.notTrustDomains);
   });
   rule.to?.forEach(t => {
     const op = t.operation ?? {};

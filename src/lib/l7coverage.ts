@@ -1,5 +1,7 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { listState } from './access';
+import { trustDomainConditionPaths, trustDomainSupport } from './analyze';
+import { istiodVersion } from './controlPlaneParse';
 import { useMeshStatus } from './detect';
 import { useSidecarInjectors } from './injection';
 import { L7Subject, resolveL7Coverage } from './l7decision';
@@ -24,6 +26,8 @@ export function useL7Coverage(policy: L7Subject) {
     gatewayUnknown,
     gatewayLoading,
     loading,
+    istiod,
+    istiodListState,
   } = useMeshStatus();
   const [namespaces, namespacesError] = K8s.ResourceClasses.Namespace.useList();
   const { rootNamespace, rootVerified, loading: meshConfigLoading } = useMeshConfig();
@@ -62,6 +66,7 @@ export function useL7Coverage(policy: L7Subject) {
   const injectors = useSidecarInjectors();
 
   return resolveL7Coverage(policy, {
+    trustDomainSupport: istiodTrustDomainSupport(istiod),
     ambientEnabled,
     ambientUnknown: ztunnelUnknown,
     ambientUnknownNamespaces: dataPlaneForbiddenNamespaces,
@@ -75,6 +80,9 @@ export function useL7Coverage(policy: L7Subject) {
       (services === null && !servicesError) ||
       injectors.loading ||
       meshConfigLoading ||
+      // The istiod version decides only source.trustDomain, so only such a
+      // policy waits for it; an empty list before it answers is no version.
+      (istiodListState === 'loading' && trustDomainConditionPaths(policy.spec?.rules).length > 0) ||
       (rootSelector && listState(podQuery) === 'loading'),
     waypoints,
     gateways,
@@ -88,4 +96,9 @@ export function useL7Coverage(policy: L7Subject) {
     rootNamespace,
     rootVerified,
   });
+}
+
+/** Which proxies every istiod in the cluster hands trust domains to, from its image tag. */
+export function istiodTrustDomainSupport(istiod: Array<{ jsonData?: any }> | undefined) {
+  return trustDomainSupport((istiod ?? []).map(d => istiodVersion([d])));
 }

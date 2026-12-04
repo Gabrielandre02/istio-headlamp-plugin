@@ -1,6 +1,18 @@
 import { Box, Typography } from '@mui/material';
 import { ReactNode } from 'react';
+import { TRUST_DOMAIN_CONDITION_KEY } from '../../lib/analyze';
+import {
+  hasTrustDomains,
+  isEmptyBlock,
+  OPERATION_FIELDS,
+  RuleField,
+  SOURCE_FIELDS,
+  TRUST_DOMAIN_CONDITION_NOTE,
+  TRUST_DOMAIN_NOTE,
+  unknownFields,
+} from '../../lib/authzRule';
 import { AuthorizationRule } from '../../resources/types';
+import { InlineSpec } from '../common/InlineSpec';
 import { ChipList } from '../common/SpecSection';
 
 /**
@@ -44,7 +56,8 @@ function Field({
       <Typography
         variant="caption"
         sx={{
-          minWidth: '6.5rem',
+          // Wide enough for the longest label, "not service account".
+          minWidth: '8.5rem',
           flexShrink: 0,
           fontWeight: 600,
           color: negated ? 'error.main' : 'text.secondary',
@@ -81,29 +94,58 @@ function Or() {
   );
 }
 
+/**
+ * One `source` or `operation`: a line per field it sets, then any field this
+ * plugin does not know, as written, so that nothing narrowing the rule is hidden.
+ */
+function Block({
+  block,
+  fields,
+  filter,
+  any,
+}: {
+  block: Record<string, unknown> | undefined;
+  fields: RuleField[];
+  filter?: string;
+  any: string;
+}) {
+  if (isEmptyBlock(block)) return <Any>{any}</Any>;
+  const unknown = unknownFields(block, fields);
+  return (
+    <>
+      {fields.map(f => {
+        const items = block?.[f.key];
+        return Array.isArray(items) ? (
+          <Field
+            key={`${f.key}`}
+            label={f.label}
+            items={items.map(String)}
+            filter={filter}
+            negated={f.negated}
+          />
+        ) : null;
+      })}
+      {Object.keys(unknown).length > 0 && <InlineSpec value={unknown} />}
+    </>
+  );
+}
+
 export function RuleSourceCell({ rule, filter }: { rule: AuthorizationRule; filter?: string }) {
   if (!rule.from || rule.from.length === 0) return <Any>any source</Any>;
 
   return (
     <Box sx={{ minWidth: 0 }}>
-      {rule.from.map((from, i) => {
-        const s = from.source ?? {};
-        return (
-          <Box key={i}>
-            {i > 0 && <Or />}
-            <Field label="service acct" items={s.principals} filter={filter} />
-            <Field label="service acct" items={s.notPrincipals} filter={filter} negated />
-            <Field label="namespace" items={s.namespaces} filter={filter} />
-            <Field label="namespace" items={s.notNamespaces} filter={filter} negated />
-            <Field label="JWT subject" items={s.requestPrincipals} filter={filter} />
-            <Field label="JWT subject" items={s.notRequestPrincipals} filter={filter} negated />
-            <Field label="IP block" items={s.ipBlocks} filter={filter} />
-            <Field label="IP block" items={s.notIpBlocks} filter={filter} negated />
-            <Field label="remote IP" items={s.remoteIpBlocks} filter={filter} />
-            <Field label="remote IP" items={s.notRemoteIpBlocks} filter={filter} negated />
-          </Box>
-        );
-      })}
+      {rule.from.map((from, i) => (
+        <Box key={i}>
+          {i > 0 && <Or />}
+          <Block block={from?.source} fields={SOURCE_FIELDS} filter={filter} any="any source" />
+          {hasTrustDomains(from?.source) && (
+            <Typography variant="caption" color="warning.main" sx={{ display: 'block' }}>
+              {TRUST_DOMAIN_NOTE}
+            </Typography>
+          )}
+        </Box>
+      ))}
     </Box>
   );
 }
@@ -113,22 +155,17 @@ export function RuleOperationCell({ rule, filter }: { rule: AuthorizationRule; f
 
   return (
     <Box sx={{ minWidth: 0 }}>
-      {rule.to.map((to, i) => {
-        const op = to.operation ?? {};
-        return (
-          <Box key={i}>
-            {i > 0 && <Or />}
-            <Field label="method" items={op.methods} filter={filter} />
-            <Field label="method" items={op.notMethods} filter={filter} negated />
-            <Field label="path" items={op.paths} filter={filter} />
-            <Field label="path" items={op.notPaths} filter={filter} negated />
-            <Field label="host" items={op.hosts} filter={filter} />
-            <Field label="host" items={op.notHosts} filter={filter} negated />
-            <Field label="port" items={op.ports} filter={filter} />
-            <Field label="port" items={op.notPorts} filter={filter} negated />
-          </Box>
-        );
-      })}
+      {rule.to.map((to, i) => (
+        <Box key={i}>
+          {i > 0 && <Or />}
+          <Block
+            block={to?.operation}
+            fields={OPERATION_FIELDS}
+            filter={filter}
+            any="any operation"
+          />
+        </Box>
+      ))}
     </Box>
   );
 }
@@ -152,11 +189,23 @@ export function RuleConditionCell({ rule, filter }: { rule: AuthorizationRule; f
           >
             {cond.key}
           </Typography>
-          <ChipList
-            items={cond.values ?? cond.notValues}
-            max={8}
-            color={cond.notValues ? 'error' : undefined}
-          />
+          {cond.key === TRUST_DOMAIN_CONDITION_KEY && (
+            <Typography variant="caption" color="warning.main" sx={{ display: 'block' }}>
+              {TRUST_DOMAIN_CONDITION_NOTE}
+            </Typography>
+          )}
+          {/* Both lists may be set: the value has to match one of `values` and none of `notValues`. */}
+          {cond.values && cond.values.length > 0 && <ChipList items={cond.values} max={8} />}
+          {cond.notValues && cond.notValues.length > 0 && (
+            <Box sx={{ display: 'flex', gap: 0.75, alignItems: 'baseline', minWidth: 0 }}>
+              <Typography variant="caption" sx={{ fontWeight: 600, color: 'error.main' }}>
+                not
+              </Typography>
+              <Box sx={{ minWidth: 0 }}>
+                <ChipList items={cond.notValues} max={8} color="error" />
+              </Box>
+            </Box>
+          )}
         </Box>
       ))}
     </Box>

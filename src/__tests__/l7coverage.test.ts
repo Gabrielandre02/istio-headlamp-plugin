@@ -1371,3 +1371,67 @@ describe('a root-namespace policy in a sidecar-only mesh', () => {
     ).not.toHaveProperty('scope');
   });
 });
+
+describe('source.trustDomain at ztunnel, by istiod version', () => {
+  // From istiod 1.30.2 to 1.30.8 the only rule of this ALLOW policy is HTTP for
+  // ztunnel, so it fails closed there; from 1.30.9, 1.31.5 and 1.32.1 it is L4.
+  const trustDomain = { when: [{ key: 'source.trustDomain', values: ['example.com'] }] };
+  const td = selectorPolicy('ALLOW', [trustDomain]);
+
+  it('counts it as L4 with a patched istiod', () => {
+    expect(resolveL7Coverage(td, { ...READY, trustDomainSupport: 'patched' })).toEqual({
+      state: 'l4',
+      requirements: [],
+    });
+  });
+
+  it('keeps the fail-closed verdict with an unpatched istiod', () => {
+    expect(resolveL7Coverage(td, { ...READY, trustDomainSupport: 'unpatched' })).toMatchObject({
+      state: 'ztunnel-denies',
+      requirements: ['rules[0].when[0].key = source.trustDomain'],
+      allRules: true,
+    });
+  });
+
+  it('says the verdict is unconfirmed when the istiod version is unknown', () => {
+    for (const inputs of [READY, { ...READY, trustDomainSupport: 'unknown' as const }]) {
+      expect(resolveL7Coverage(td, inputs)).toMatchObject({
+        state: 'unknown',
+        reason: expect.stringContaining('istiod version could not be read'),
+      });
+    }
+  });
+
+  it('drops it from the L7 requirements when no proxy reads it', () => {
+    // Before 1.30.2 a waypoint drops the rule too, so it is no reason for one;
+    // the trust domain warning on the page says what happens instead.
+    expect(resolveL7Coverage(td, { ...READY, trustDomainSupport: 'ignored' })).toEqual({
+      state: 'l4',
+      requirements: [],
+    });
+    const withPath = selectorPolicy('ALLOW', [
+      { ...trustDomain, to: [{ operation: { paths: ['/admin'] } }] },
+    ]);
+    expect(resolveL7Coverage(withPath, { ...READY, trustDomainSupport: 'ignored' })).toMatchObject({
+      state: 'ztunnel-denies',
+      requirements: ['rules[0].to[0].operation.paths'],
+    });
+  });
+
+  it('still credits sidecars with the rest of the policy whatever the version', () => {
+    expect(
+      resolveL7Coverage(td, { ...READY, namespaces: SIDECAR_NS, trustDomainSupport: 'unknown' })
+        .state
+    ).toBe('sidecar');
+  });
+
+  it('leaves a dry-run policy to its own notice', () => {
+    const dryRun = {
+      ...td,
+      metadata: { ...td.metadata, annotations: { 'istio.io/dry-run': 'true' } },
+    };
+    expect(resolveL7Coverage(dryRun, { ...READY, trustDomainSupport: 'unknown' }).state).toBe(
+      'dry-run'
+    );
+  });
+});

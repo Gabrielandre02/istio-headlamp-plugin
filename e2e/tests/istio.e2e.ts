@@ -232,6 +232,72 @@ test('an AuthorizationPolicy applies to the workloads it selects', async ({ page
   await expect(appliesTo.getByText('app=reviews')).toBeVisible();
 });
 
+// Fields the rule cells once dropped: a source given only by service accounts,
+// and a condition with both values and notValues. Read in the rules table, as
+// the Full spec below repeats the values.
+test('an AuthorizationPolicy rule shows service accounts and both condition lists', async ({
+  page,
+}) => {
+  await go(page, '/istio/authorizationpolicies/e2e-dual-dataplane/e2e-authz-fields');
+  const rules = page.getByRole('table');
+  const sa = rules.getByText('service account', { exact: true }).locator('xpath=..');
+  await expect(sa.getByText('shop/frontend')).toBeVisible();
+  const notSa = rules.getByText('not service account', { exact: true }).locator('xpath=..');
+  await expect(notSa.getByText('shop/legacy')).toBeVisible();
+  const condition = rules.getByRole('cell', { name: /request\.headers\[x-env\]/ });
+  await expect(condition.getByText('prod*', { exact: true })).toBeVisible();
+  const not = condition.getByText('not', { exact: true }).locator('xpath=..');
+  await expect(not.getByText('prod-canary', { exact: true })).toBeVisible();
+  await expect(not.getByText('prod*', { exact: true })).toHaveCount(0);
+});
+
+// The kind cluster runs istiod 1.30.1, which reads trust domains for no proxy:
+// measured there, a sidecar skips a rule with source.trustDomain as an
+// "unknown attribute". The page says so, and neither claims that sidecars and
+// waypoints read them nor asks for a waypoint.
+test('an AuthorizationPolicy says what this istiod does with trust domains', async ({ page }) => {
+  await go(page, '/istio/authorizationpolicies/e2e-dual-dataplane/e2e-trust-domain');
+  await expect(page.getByText('No proxy enforces these trust domains')).toBeVisible();
+  await expect(page.getByText(/istiod 1\.30\.1\S* reads trust domains for no proxy/)).toBeVisible();
+  await expect(
+    page.getByText(
+      /drops every rule with a source\.trustDomain condition, so the policy allows less/
+    )
+  ).toBeVisible();
+  await expect(page.getByText(/Sidecars and waypoints read them\./)).toHaveCount(0);
+  await expect(page.getByText('ztunnel does not enforce these trust domains')).toHaveCount(0);
+  await expect(page.getByText(/Not expressible/)).toHaveCount(0);
+  const rules = page.getByRole('table');
+  await expect(
+    rules.getByText(/a rule with this key is dropped by Istio before 1\.30\.2/)
+  ).toBeVisible();
+});
+
+test('a dry-run AuthorizationPolicy makes no trust domain claim', async ({ page }) => {
+  await go(page, '/istio/authorizationpolicies/e2e-dual-dataplane/e2e-trust-domain-dry-run');
+  await expect(page.getByText('This policy has the dry-run annotation')).toBeVisible();
+  await expect(
+    page.getByText(/(does not|cannot) enforce|No proxy enforces|[Tt]rust domain support/)
+  ).toHaveCount(0);
+});
+
+test('a RequestAuthentication rule shows a cookie and what it passes upstream', async ({
+  page,
+}) => {
+  await go(page, '/istio/requestauthentications/e2e-dual-dataplane/e2e-jwt-fields');
+  const jwt = page.getByRole('table');
+  await expect(jwt.getByText('cookie auth-token', { exact: true })).toBeVisible();
+  await expect(jwt.getByText(/Authorization: Bearer/)).toHaveCount(0);
+  await expect(jwt.getByText('original token', { exact: true })).toBeVisible();
+  await expect(jwt.getByText('claim group in x-jwt-group', { exact: true })).toBeVisible();
+  await expect(jwt.getByText('fetch timeout 10s', { exact: true })).toBeVisible();
+  await expect(jwt.getByText('roles', { exact: true })).toBeVisible();
+  // The second rule: its cookie keeps the token, and its inline keys take no timeout.
+  await expect(jwt.getByText('token left in cookie session', { exact: true })).toBeVisible();
+  await expect(jwt.getByText('(inline)', { exact: true })).toBeVisible();
+  await expect(jwt.getByText('fetch timeout 3s')).toHaveCount(0);
+});
+
 test('a WasmPlugin applies to the workloads it selects', async ({ page }) => {
   await go(page, '/istio/wasmplugins/shop/rate-limit');
   const appliesTo = page.getByText('Workloads in shop matching:').locator('xpath=..');

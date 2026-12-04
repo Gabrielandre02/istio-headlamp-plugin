@@ -346,3 +346,66 @@ metadata: {name: e2e-root-selector-pa, namespace: istio-system}
 spec:
   selector: {matchLabels: {app: e2e-none}}
   mtls: {mode: STRICT}
+---
+# Fields the rule and JWT tables once left out: service accounts, a condition
+# with both values and notValues, and a token read from a cookie. Both select
+# no Pod.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: {name: e2e-authz-fields, namespace: e2e-dual-dataplane}
+spec:
+  selector: {matchLabels: {app: e2e-none}}
+  action: ALLOW
+  rules:
+    - from: [{source: {serviceAccounts: ["shop/frontend"], notServiceAccounts: ["shop/legacy"]}}]
+      when:
+        - key: request.headers[x-env]
+          values: ["prod*"]
+          notValues: ["prod-canary"]
+---
+apiVersion: security.istio.io/v1
+kind: RequestAuthentication
+metadata: {name: e2e-jwt-fields, namespace: e2e-dual-dataplane}
+spec:
+  selector: {matchLabels: {app: e2e-none}}
+  jwtRules:
+    - issuer: "https://issuer.example"
+      jwksUri: "https://issuer.example/.well-known/jwks.json"
+      fromCookies: [auth-token]
+      forwardOriginalToken: true
+      outputClaimToHeaders: [{header: x-jwt-group, claim: group}]
+      timeout: 10s
+      spaceDelimitedClaims: [roles]
+    # Envoy does not remove a token from a cookie; inline keys are not fetched,
+    # so the timeout is not shown for them.
+    - issuer: "https://other.example"
+      jwks: '{"keys":[]}'
+      fromCookies: [session]
+      timeout: 3s
+---
+# A trust domain condition istiod cannot turn into a principal match for
+# ztunnel (a leading wildcard), in an ALLOW policy that selects no Pod.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: {name: e2e-trust-domain, namespace: e2e-dual-dataplane}
+spec:
+  selector: {matchLabels: {app: e2e-none}}
+  action: ALLOW
+  rules:
+    - from: [{source: {namespaces: [shop]}}]
+      when: [{key: source.trustDomain, values: ["*.example.com"]}]
+---
+# The same condition in a dry-run DENY policy, which ztunnel does not get by
+# default: the page shows the dry-run notice and no trust domain effect.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: e2e-trust-domain-dry-run
+  namespace: e2e-dual-dataplane
+  annotations: {istio.io/dry-run: "true"}
+spec:
+  selector: {matchLabels: {app: e2e-none}}
+  action: DENY
+  rules:
+    - from: [{source: {namespaces: [shop]}}]
+      when: [{key: source.trustDomain, values: ["*.example.com"]}]
