@@ -1,10 +1,10 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
-import { Link, SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
+import { Link, SectionBox, SectionHeader } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Alert, Box, Chip, Typography } from '@mui/material';
-import { useMemo } from 'react';
+import { Fragment, useMemo } from 'react';
 import { ChipList } from '../components/common/SpecSection';
 import { Mono, SpecTable } from '../components/detail/Table';
-import { isIncomplete, ListState, listState } from '../lib/access';
+import { clusterScope, isIncomplete, ListState, listState } from '../lib/access';
 import { useMeshStatus } from '../lib/detect';
 import { USE_WAYPOINT, WAYPOINT_FOR } from '../lib/labels';
 import { policiesByWaypoint, waypointCoverage, waypointKey } from '../lib/mesh';
@@ -52,8 +52,26 @@ function Coverage({
  * to answer "what does this waypoint handle" is to scan Services and Namespaces
  * and resolve each one back. That reverse lookup is exactly what is tedious to
  * do with kubectl, so it belongs in the UI.
+ *
+ * Each selected cluster runs its own mesh, so each gets its own page: its own
+ * control plane, and list states that another cluster's 403 cannot change.
  */
 export function WaypointsPage() {
+  const clusters = K8s.useSelectedClusters();
+  if (clusters.length <= 1) return <ClusterWaypoints />;
+  return (
+    <>
+      {clusters.map(cluster => (
+        <Fragment key={cluster}>
+          <SectionHeader title={cluster} />
+          <ClusterWaypoints cluster={cluster} />
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+function ClusterWaypoints({ cluster }: { cluster?: string }) {
   const {
     waypoints,
     ambientEnabled,
@@ -61,10 +79,11 @@ export function WaypointsPage() {
     dataPlaneForbiddenNamespaces,
     loading,
     gatewayListState,
-  } = useMeshStatus();
-  const nsQuery = K8s.ResourceClasses.Namespace.useList();
-  const svcQuery = K8s.ResourceClasses.Service.useList();
-  const apQuery = AuthorizationPolicy.useList();
+  } = useMeshStatus(cluster);
+  const scope = clusterScope(cluster);
+  const nsQuery = K8s.ResourceClasses.Namespace.useList(scope);
+  const svcQuery = K8s.ResourceClasses.Service.useList(scope);
+  const apQuery = AuthorizationPolicy.useList(scope);
   const [namespaces] = nsQuery;
   const [services] = svcQuery;
   const [policies] = apQuery;
@@ -113,10 +132,7 @@ export function WaypointsPage() {
     };
   });
 
-  // Same-named waypoints in several selected clusters are told apart by cluster.
-  const multiCluster = new Set(waypoints.map(w => w.cluster)).size > 1;
-  const label = (w: any) =>
-    `${multiCluster ? `${w.cluster}: ` : ''}${w.metadata.namespace}/${w.metadata.name}`;
+  const label = (w: any) => `${w.metadata.namespace}/${w.metadata.name}`;
 
   // Only a waypoint whose enrolments could all be read can be called orphaned.
   const orphaned =

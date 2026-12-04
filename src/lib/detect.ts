@@ -48,14 +48,14 @@ export interface IstioCrdInfo {
  * Sidebar entries for missing CRDs are hidden rather than rendered as broken
  * pages -- Istio installs differ (EnvoyFilter-only meshes, no telemetry API,
  * Gateway API absent) and a plugin that assumes everything is installed is the
- * main way these plugins rot.
+ * main way these plugins rot. With `cluster`, only that cluster's CRDs.
  */
-export function useIstioCrds(): {
+export function useIstioCrds(cluster?: string): {
   crds: Map<string, IstioCrdInfo>;
   loading: boolean;
   error: unknown;
 } {
-  const [items, error] = CRD.useList();
+  const [items, error] = CRD.useList(clusterScope(cluster));
 
   const crds = useMemo(() => {
     const map = new Map<string, IstioCrdInfo>();

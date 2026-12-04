@@ -2,11 +2,11 @@ import { Icon } from '@iconify/react';
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { Link, SectionBox, SectionHeader } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Alert, Box, Card, CardContent, Chip, Typography } from '@mui/material';
-import { ReactNode, useMemo } from 'react';
+import { Fragment, ReactNode, useMemo } from 'react';
 import { MeshBadge } from '../components/common/Badges';
 import { ChipList } from '../components/common/SpecSection';
 import { Mono, SpecTable } from '../components/detail/Table';
-import { isIncomplete, ListState } from '../lib/access';
+import { clusterScope, isIncomplete, ListState } from '../lib/access';
 import { istiodVersion, managedStatusNote } from '../lib/controlPlaneParse';
 import { useIstioCrds, useMeshStatus } from '../lib/detect';
 import { useSidecarInjectors } from '../lib/injection';
@@ -16,11 +16,30 @@ import { namespaceMeshState, resolveWaypoint } from '../lib/mesh';
 /**
  * Mesh Overview: the page that answers "what kind of mesh is this, and is it healthy"
  * before you go looking at individual resources.
+ *
+ * Each selected cluster runs its own mesh, with its own control-plane
+ * namespace, so each gets its own overview.
  */
 export function MeshOverview() {
-  const status = useMeshStatus();
-  const { crds } = useIstioCrds();
-  const [namespaces] = K8s.ResourceClasses.Namespace.useList();
+  const clusters = K8s.useSelectedClusters();
+  const multi = clusters.length > 1;
+  return (
+    <>
+      <SectionHeader title="Istio mesh overview" />
+      {(multi ? clusters : [undefined]).map(cluster => (
+        <Fragment key={cluster ?? ''}>
+          {multi && <SectionHeader title={cluster} />}
+          <ClusterOverview cluster={cluster} />
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+function ClusterOverview({ cluster }: { cluster?: string }) {
+  const status = useMeshStatus(cluster);
+  const { crds } = useIstioCrds(cluster);
+  const [namespaces] = K8s.ResourceClasses.Namespace.useList(clusterScope(cluster));
   const injectors = useSidecarInjectors();
 
   const enrolment = useMemo(() => {
@@ -62,8 +81,6 @@ export function MeshOverview() {
     // Headlamp's own pages get their breathing room from the layout; a plugin
     // route renders bare, so the last section sat flush against the bottom edge.
     <Box sx={{ pb: 6 }}>
-      <SectionHeader title="Istio mesh overview" />
-
       <Box
         sx={{
           display: 'grid',
