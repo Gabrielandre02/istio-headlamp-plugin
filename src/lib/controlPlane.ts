@@ -1,6 +1,6 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { useMemo } from 'react';
-import { listState } from './access';
+import { isIncomplete, ListState, listState } from './access';
 import {
   controlPlaneNamespace,
   controlPlaneNamespaceKnown,
@@ -19,9 +19,14 @@ export * from './controlPlaneParse';
 export function useControlPlaneNamespace(): {
   namespace: string;
   loading: boolean;
+  /** The lookup failed somewhere (403, 5xx, dropped) and found no istiod. */
   unknown: boolean;
+  /** The lookup was refused with a 403 somewhere. */
+  denied: boolean;
   /** `namespace` was found, not the fallback; see `controlPlaneNamespaceKnown`. */
   known: boolean;
+  /** How far the cluster-wide lookup got; `loading` also while Headlamp probes the apiVersion. */
+  discovery: ListState;
   forbiddenNamespaces: string[];
 } {
   const query = K8s.ResourceClasses.Deployment.useList({ labelSelector: ISTIOD_SELECTOR });
@@ -34,9 +39,13 @@ export function useControlPlaneNamespace(): {
     const forbidden = errors.some(error => error?.status === 403);
     return {
       namespace: controlPlaneNamespace(istiods ?? []),
-      loading: query.isLoading,
-      unknown: !query.isLoading && !istiodFound && forbidden,
+      // Headlamp lists start from placeholder data, so isLoading stays false
+      // while a failing request is retried; the list state does not.
+      loading: query.isLoading || lookup === 'loading',
+      unknown: !istiodFound && isIncomplete(lookup),
+      denied: forbidden,
       known: controlPlaneNamespaceKnown(istiodFound, lookup),
+      discovery: lookup,
       forbiddenNamespaces: forbiddenDataPlaneNamespaces(errors),
     };
   }, [istiods, query.errors, query.isLoading, lookup]);

@@ -2,12 +2,18 @@ import { Icon } from '@iconify/react';
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { Link, SectionBox, SectionHeader } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Alert, Box, Card, CardContent, Chip, Typography } from '@mui/material';
-import { ReactNode, useMemo } from 'react';
+import { Fragment, ReactNode, useMemo } from 'react';
 import { MeshBadge } from '../components/common/Badges';
 import { ChipList } from '../components/common/SpecSection';
 import { Mono, SpecTable } from '../components/detail/Table';
 import { isIncomplete, ListState } from '../lib/access';
-import { istiodVersion, managedStatusNote } from '../lib/controlPlaneParse';
+import {
+  DataPlaneGap,
+  dataPlaneUnknownDetail,
+  dataPlaneUnknownReasons,
+  istiodVersion,
+  managedStatusNote,
+} from '../lib/controlPlaneParse';
 import { useIstioCrds, useMeshStatus } from '../lib/detect';
 import { useSidecarInjectors } from '../lib/injection';
 import { WAYPOINT_FOR } from '../lib/labels';
@@ -90,9 +96,11 @@ export function MeshOverview() {
               : status.controlPlaneUnknown
               ? status.managedUnknown
                 ? 'ControlPlaneRevision access denied in istio-system'
-                : `Deployment access denied in ${
+                : status.controlPlaneDenied
+                ? `Deployment access denied in ${
                     status.controlPlaneForbiddenNamespaces.join(', ') || 'the cluster'
                   }`
+                : 'Deployment listing failed'
               : managedOnly
               ? `Google-managed: ${status.managed.map(m => m.name).join(', ')}${managedNote}`
               : `${status.istiod.length} istiod deployment${status.istiod.length === 1 ? '' : 's'}`
@@ -129,7 +137,7 @@ export function MeshOverview() {
             status.dataPlaneLoading
               ? 'Checking DaemonSets'
               : status.ztunnelUnknown
-              ? 'DaemonSet access denied'
+              ? dataPlaneUnknownDetail(status)
               : describeEnrolment(enrolment)
           }
           tone={status.dataPlaneLoading || status.ztunnelUnknown ? 'warn' : 'ok'}
@@ -141,7 +149,7 @@ export function MeshOverview() {
           missingNote="not installed (sidecar mesh)"
           unknown={status.ztunnelUnknown}
           loading={status.dataPlaneLoading}
-          forbiddenNamespaces={status.dataPlaneForbiddenNamespaces}
+          unknownDetail={dataPlaneUnknownDetail(status)}
         />
         <DaemonSetCard
           icon="mdi:lan-connect"
@@ -150,7 +158,7 @@ export function MeshOverview() {
           missingNote="not installed"
           unknown={status.cniUnknown}
           loading={status.dataPlaneLoading}
-          forbiddenNamespaces={status.dataPlaneForbiddenNamespaces}
+          unknownDetail={dataPlaneUnknownDetail(status)}
         />
       </Box>
 
@@ -160,18 +168,12 @@ export function MeshOverview() {
             {status.ztunnelUnknown
               ? 'Ambient mode could not be confirmed'
               : 'Ambient mode was confirmed by ztunnel, but istio-cni could not be confirmed'}
-            . DaemonSet access was denied in{' '}
-            <Mono>
-              {status.dataPlaneForbiddenNamespaces.length > 0
-                ? status.dataPlaneForbiddenNamespaces.join(', ')
-                : 'one or more namespaces'}
-            </Mono>
-            .
+            : <DataPlaneUnknownReasons gap={status} />.
           </Alert>
         </Box>
       )}
 
-      {status.ambientEnabled && !status.cni && !status.cniUnknown && (
+      {status.ambientEnabled && !status.cni && !status.cniUnknown && !status.dataPlaneLoading && (
         <Box sx={{ px: 2, pt: 2 }}>
           <Alert severity="error">
             ztunnel is running but the <Mono>istio-cni</Mono> DaemonSet is missing. Ambient mode
@@ -394,6 +396,21 @@ function StatCard({
   );
 }
 
+/** Why ztunnel or istio-cni could not be confirmed, with the namespaces set as code. */
+export function DataPlaneUnknownReasons({ gap }: { gap: DataPlaneGap }) {
+  return (
+    <>
+      {dataPlaneUnknownReasons(gap).map((reason, i) => (
+        <Fragment key={reason.text}>
+          {i > 0 && '; '}
+          {reason.text}
+          {reason.namespaces.length > 0 && <Mono>{reason.namespaces.join(', ')}</Mono>}
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
 function DaemonSetCard({
   icon,
   label,
@@ -401,7 +418,7 @@ function DaemonSetCard({
   missingNote,
   unknown,
   loading,
-  forbiddenNamespaces = [],
+  unknownDetail,
 }: {
   icon: string;
   label: string;
@@ -409,7 +426,8 @@ function DaemonSetCard({
   missingNote: string;
   unknown?: boolean;
   loading?: boolean;
-  forbiddenNamespaces?: string[];
+  /** Why a missing DaemonSet is unknown rather than absent. */
+  unknownDetail?: string;
 }) {
   if (loading && !ds) {
     return (
@@ -424,10 +442,8 @@ function DaemonSetCard({
   }
   if (!ds) {
     // Absent and unreadable look the same from here, so say which one it is.
-    const deniedIn =
-      forbiddenNamespaces.length > 0 ? forbiddenNamespaces.join(', ') : 'one or more namespaces';
     const [value, detail] = unknown
-      ? ['unknown', `Access denied in ${deniedIn}`]
+      ? ['unknown', unknownDetail || 'Could not be confirmed']
       : ['absent', missingNote];
     return <StatCard icon={icon} label={label} value={value} detail={detail} tone="warn" />;
   }

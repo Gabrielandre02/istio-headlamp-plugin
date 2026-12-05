@@ -6,7 +6,7 @@ import {
   controlPlaneStatus,
   crdState,
   dataPlaneNamespaces,
-  dataPlaneResourceUnknown,
+  dataPlaneStatus,
   forbiddenDataPlaneNamespaces,
   isIstiod,
   ManagedControlPlane,
@@ -122,23 +122,35 @@ export interface MeshStatus {
    */
   istiodListState: ListState;
   /**
-   * A missing control plane could not be confirmed because Deployment or
-   * ControlPlaneRevision access was denied.
+   * A missing control plane could not be confirmed because a Deployment
+   * lookup failed or ControlPlaneRevision access was denied.
    */
   controlPlaneUnknown: boolean;
+  /** A Deployment lookup was refused with a 403, rather than only failing. */
+  controlPlaneDenied: boolean;
   /** The Deployments were readable; only ControlPlaneRevision access was denied. */
   managedUnknown: boolean;
   /** Namespaces where a namespaced control-plane query was forbidden. */
   controlPlaneForbiddenNamespaces: string[];
   /** True when a ztunnel DaemonSet was found; this does not imply it is healthy. */
   ambientEnabled: boolean;
-  /** A missing ztunnel could not be confirmed because a namespace was forbidden. */
+  /**
+   * A missing ztunnel could not be confirmed: DaemonSet listing failed, or
+   * the namespace istiod runs in was not found, so the one ztunnel sits in
+   * may not have been searched.
+   */
   ztunnelUnknown: boolean;
-  /** A missing istio-cni DaemonSet could not be confirmed because a namespace was forbidden. */
+  /** A missing istio-cni DaemonSet could not be confirmed, for the same reasons. */
   cniUnknown: boolean;
+  /** The namespaces ztunnel and istio-cni were looked for in. */
+  dataPlaneNamespaces: string[];
+  /** The control-plane namespace was not found, so only the fallback namespaces were searched. */
+  dataPlaneNamespaceUnconfirmed: boolean;
+  /** Listing DaemonSets failed in at least one of `dataPlaneNamespaces`. */
+  dataPlaneListFailed: boolean;
   /** Namespaces where this account could not list DaemonSets. */
   dataPlaneForbiddenNamespaces: string[];
-  /** Whether DaemonSet queries are still pending. */
+  /** Whether DaemonSet queries, or the namespace they need, are still pending. */
   dataPlaneLoading: boolean;
   loading: boolean;
 }
@@ -179,6 +191,7 @@ export function useMeshStatus(): MeshStatus {
   const [gateways, gatewayError] = gatewayQuery;
   const gatewayListState = listState(gatewayQuery);
   const istiodListState = listState(deploymentQuery);
+  const daemonSetListState = listState(daemonSetQuery);
 
   return useMemo(() => {
     const istiod = (deployments ?? []).filter(isIstiod);
@@ -188,12 +201,24 @@ export function useMeshStatus(): MeshStatus {
       managedFound: managed.length > 0,
       namespaceLoading: controlPlane.loading,
       namespaceUnknown: controlPlane.unknown,
-      deploymentsLoading: deploymentQuery.isLoading,
+      namespaceDenied: controlPlane.denied,
+      deploymentsLoading: deploymentQuery.isLoading || istiodListState === 'loading',
       deploymentErrors,
       revisions: lookup,
     });
     const ztunnel = (daemonSets ?? []).find(d => d.metadata.name.includes('ztunnel')) ?? null;
     const cni = (daemonSets ?? []).find(d => d.metadata.name.includes('istio-cni')) ?? null;
+    const dataPlaneState = dataPlaneStatus({
+      discovery: controlPlane.discovery,
+      istiodFound: istiod.length > 0,
+      istiodList: istiodListState,
+      // While Headlamp probes the apiVersion the list is null with isLoading
+      // false, which read as "no ztunnel" and flashed "not ambient".
+      daemonSetsLoading: daemonSetQuery.isLoading || daemonSetListState === 'loading',
+      daemonSetErrors,
+      ztunnelFound: Boolean(ztunnel),
+      cniFound: Boolean(cni),
+    });
 
     const waypoints = (gateways ?? []).filter(
       g => (g.jsonData as any)?.spec?.gatewayClassName === WAYPOINT_GATEWAY_CLASS
@@ -206,6 +231,7 @@ export function useMeshStatus(): MeshStatus {
       controlPlaneLoading: controlPlaneState.loading,
       istiodListState,
       controlPlaneUnknown: controlPlaneState.unknown,
+      controlPlaneDenied: controlPlaneState.denied,
       managedUnknown: controlPlaneState.managedUnknown,
       controlPlaneForbiddenNamespaces: [
         ...new Set([
@@ -221,13 +247,18 @@ export function useMeshStatus(): MeshStatus {
       gatewayLoading: gatewayQuery.isLoading,
       gatewayListState,
       ambientEnabled: Boolean(ztunnel),
-      ztunnelUnknown:
-        !daemonSetQuery.isLoading && dataPlaneResourceUnknown(daemonSetErrors, Boolean(ztunnel)),
-      cniUnknown:
-        !daemonSetQuery.isLoading && dataPlaneResourceUnknown(daemonSetErrors, Boolean(cni)),
+      ztunnelUnknown: dataPlaneState.ztunnelUnknown,
+      cniUnknown: dataPlaneState.cniUnknown,
+      dataPlaneNamespaces: dataPlane,
+      dataPlaneNamespaceUnconfirmed: dataPlaneState.namespaceUnconfirmed,
+      dataPlaneListFailed: dataPlaneState.listFailed,
       dataPlaneForbiddenNamespaces: forbiddenDataPlaneNamespaces(daemonSetErrors),
-      dataPlaneLoading: daemonSetQuery.isLoading,
-      loading: controlPlane.loading || deploymentQuery.isLoading || daemonSetQuery.isLoading,
+      dataPlaneLoading: dataPlaneState.loading,
+      loading:
+        controlPlane.loading ||
+        deploymentQuery.isLoading ||
+        istiodListState === 'loading' ||
+        dataPlaneState.loading,
     };
   }, [
     controlPlane,
@@ -238,6 +269,7 @@ export function useMeshStatus(): MeshStatus {
     revisions,
     lookup,
     daemonSetQuery.isLoading,
+    daemonSetListState,
     daemonSets,
     daemonSetErrors,
     gateways,

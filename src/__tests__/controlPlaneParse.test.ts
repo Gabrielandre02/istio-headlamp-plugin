@@ -5,8 +5,14 @@ import {
   controlPlaneNamespaceKnown,
   controlPlaneStatus,
   crdState,
+  DataPlaneGap,
+  DataPlaneInputs,
   dataPlaneNamespaces,
   dataPlaneResourceUnknown,
+  dataPlaneStatus,
+  dataPlaneUnknownDetail,
+  dataPlaneUnknownReasons,
+  dataPlaneUnknownReasonText,
   forbiddenDataPlaneNamespaces,
   isIstiod,
   istiodVersion,
@@ -53,6 +59,177 @@ describe('controlPlaneNamespaceKnown', () => {
     expect(controlPlaneNamespaceKnown(false, 'unreadable')).toBe(false);
     expect(controlPlaneNamespaceKnown(false, 'partial')).toBe(false);
     expect(controlPlaneNamespaceKnown(false, 'loading')).toBe(false);
+  });
+});
+
+/**
+ * ztunnel and istio-cni are looked for next to istiod. When the cluster-wide
+ * istiod lookup fails, only istio-system and kube-system are searched, and an
+ * empty answer there says nothing about a custom namespace (#58).
+ */
+describe('dataPlaneStatus', () => {
+  // The cluster-wide Deployment list was refused; the fallback namespaces
+  // answered and held no istiod, ztunnel or istio-cni.
+  const undiscovered: DataPlaneInputs = {
+    discovery: 'unreadable',
+    istiodFound: false,
+    istiodList: 'complete',
+    daemonSetsLoading: false,
+    daemonSetErrors: [],
+    ztunnelFound: false,
+    cniFound: false,
+  };
+  const discovered: DataPlaneInputs = { ...undiscovered, discovery: 'complete' };
+
+  it('keeps a missing ztunnel unknown when only the fallback namespaces were searched', () => {
+    expect(dataPlaneStatus(undiscovered)).toEqual({
+      loading: false,
+      ztunnelUnknown: true,
+      cniUnknown: true,
+      namespaceUnconfirmed: true,
+      listFailed: false,
+    });
+  });
+
+  // Discovery is incomplete when some scope failed, not only when all did.
+  it('treats a partial lookup that found no istiod as undiscovered', () => {
+    expect(dataPlaneStatus({ ...undiscovered, discovery: 'partial' }).ztunnelUnknown).toBe(true);
+  });
+
+  it('keeps a ztunnel found in a fallback namespace', () => {
+    const status = dataPlaneStatus({ ...undiscovered, ztunnelFound: true });
+    expect(status.ztunnelUnknown).toBe(false);
+    // istio-cni may still sit next to istiod, wherever that is.
+    expect(status.cniUnknown).toBe(true);
+  });
+
+  it('reads a missing ztunnel as absent once the namespace was discovered', () => {
+    expect(dataPlaneStatus(discovered)).toEqual({
+      loading: false,
+      ztunnelUnknown: false,
+      cniUnknown: false,
+      namespaceUnconfirmed: false,
+      listFailed: false,
+    });
+  });
+
+  // istio-system wins discovery whenever istiod runs there, so finding one in
+  // the fallback settles the namespace the failed lookup could not.
+  it('settles the namespace by an istiod found in istio-system', () => {
+    const status = dataPlaneStatus({ ...undiscovered, istiodFound: true });
+    expect(status.namespaceUnconfirmed).toBe(false);
+    expect(status.ztunnelUnknown).toBe(false);
+  });
+
+  it('does not settle it when istio-system could not be listed either', () => {
+    expect(dataPlaneStatus({ ...undiscovered, istiodList: 'unreadable' }).ztunnelUnknown).toBe(
+      true
+    );
+  });
+
+  // A pending lookup leaves istio-system as the namespace for now; calling the
+  // empty answer there "unknown" would flash before the real one is read.
+  it('waits for the lookup and the fallback istiod list', () => {
+    for (const pending of [
+      { ...undiscovered, discovery: 'loading' as const },
+      { ...undiscovered, istiodList: 'loading' as const },
+      { ...discovered, daemonSetsLoading: true },
+    ]) {
+      expect(dataPlaneStatus(pending)).toMatchObject({
+        loading: true,
+        ztunnelUnknown: false,
+        cniUnknown: false,
+      });
+    }
+  });
+
+  it('does not wait on a pending fallback list once the lookup answered', () => {
+    expect(dataPlaneStatus({ ...discovered, istiodList: 'loading' }).loading).toBe(false);
+  });
+
+  it('keeps DaemonSet failures unknown after a complete discovery', () => {
+    expect(dataPlaneStatus({ ...discovered, daemonSetErrors: [{ status: 403 }] })).toMatchObject({
+      ztunnelUnknown: true,
+      namespaceUnconfirmed: false,
+      listFailed: true,
+    });
+  });
+
+  it('reads a 404 as an answer', () => {
+    expect(dataPlaneStatus({ ...discovered, daemonSetErrors: [{ status: 404 }] })).toMatchObject({
+      ztunnelUnknown: false,
+      listFailed: false,
+    });
+  });
+});
+
+describe('dataPlaneUnknownReasons', () => {
+  const gap: DataPlaneGap = {
+    dataPlaneNamespaceUnconfirmed: false,
+    dataPlaneListFailed: false,
+    dataPlaneNamespaces: ['istio-system', 'kube-system'],
+    dataPlaneForbiddenNamespaces: [],
+  };
+
+  it('names the namespaces searched when istiod could not be found', () => {
+    const undiscovered = { ...gap, dataPlaneNamespaceUnconfirmed: true };
+    expect(dataPlaneUnknownReasons(undiscovered)).toEqual([
+      {
+        text: 'the namespace istiod runs in could not be found (the cluster-wide Deployment list failed), so DaemonSets were looked for only in ',
+        namespaces: ['istio-system', 'kube-system'],
+      },
+    ]);
+    expect(dataPlaneUnknownReasonText(undiscovered)).toEqual([
+      'the namespace istiod runs in could not be found (the cluster-wide Deployment list failed), so DaemonSets were looked for only in istio-system, kube-system',
+    ]);
+    expect(dataPlaneUnknownDetail(undiscovered)).toBe('istiod namespace not found');
+  });
+
+  it('names the namespaces that refused the DaemonSet list', () => {
+    const denied = {
+      ...gap,
+      dataPlaneListFailed: true,
+      dataPlaneForbiddenNamespaces: ['kube-system'],
+    };
+    expect(dataPlaneUnknownReasons(denied)).toEqual([
+      { text: 'DaemonSet access was denied in ', namespaces: ['kube-system'] },
+    ]);
+    expect(dataPlaneUnknownReasonText(denied)).toEqual([
+      'DaemonSet access was denied in kube-system',
+    ]);
+    expect(dataPlaneUnknownDetail(denied)).toBe('Access denied in kube-system');
+  });
+
+  // A 500 is no refusal; saying "denied" would send someone after RBAC.
+  it('does not call a failure without a 403 a denial', () => {
+    const failed = { ...gap, dataPlaneListFailed: true };
+    expect(dataPlaneUnknownReasonText(failed)).toEqual([
+      'DaemonSets could not be listed in one or more namespaces',
+    ]);
+    expect(dataPlaneUnknownReasons(failed)[0].namespaces).toEqual([]);
+    expect(dataPlaneUnknownDetail(failed)).toBe('DaemonSet listing failed');
+  });
+
+  it('gives both causes, in the same order as the stat card', () => {
+    const both = {
+      ...gap,
+      dataPlaneNamespaceUnconfirmed: true,
+      dataPlaneListFailed: true,
+      dataPlaneForbiddenNamespaces: ['kube-system'],
+    };
+    expect(dataPlaneUnknownReasonText(both)).toEqual([
+      'DaemonSet access was denied in kube-system',
+      expect.stringContaining('the namespace istiod runs in could not be found'),
+    ]);
+    expect(dataPlaneUnknownDetail(both)).toBe(
+      'Access denied in kube-system; istiod namespace not found'
+    );
+  });
+
+  it('says nothing when nothing is missing', () => {
+    expect(dataPlaneUnknownReasons(gap)).toEqual([]);
+    expect(dataPlaneUnknownReasonText(gap)).toEqual([]);
+    expect(dataPlaneUnknownDetail(gap)).toBe('');
   });
 });
 
@@ -253,6 +430,7 @@ describe('controlPlaneStatus', () => {
     managedFound: false,
     namespaceLoading: false,
     namespaceUnknown: false,
+    namespaceDenied: false,
     deploymentsLoading: false,
     deploymentErrors: [],
     revisions: 'settled',
@@ -265,6 +443,7 @@ describe('controlPlaneStatus', () => {
       loading: false,
       unknown: false,
       managedUnknown: false,
+      denied: false,
     });
   });
 
@@ -293,7 +472,29 @@ describe('controlPlaneStatus', () => {
   });
 
   it('cannot tell when the cluster-wide istiod lookup was denied', () => {
-    expect(controlPlaneStatus({ ...missing, namespaceUnknown: true }).unknown).toBe(true);
+    expect(
+      controlPlaneStatus({ ...missing, namespaceUnknown: true, namespaceDenied: true })
+    ).toMatchObject({ unknown: true, denied: true });
+  });
+
+  // A 500 hides an istiod as well as a 403 does; calling it "not found" made
+  // the Overview stop before it could show the data plane.
+  it('cannot tell when a Deployment lookup failed without a 403', () => {
+    expect(controlPlaneStatus({ ...missing, namespaceUnknown: true })).toMatchObject({
+      unknown: true,
+      denied: false,
+    });
+    expect(controlPlaneStatus({ ...missing, deploymentErrors: [{ status: 500 }] })).toMatchObject({
+      unknown: true,
+      denied: false,
+      managedUnknown: false,
+    });
+  });
+
+  it('reads a 404 as an answer', () => {
+    expect(controlPlaneStatus({ ...missing, deploymentErrors: [{ status: 404 }] }).unknown).toBe(
+      false
+    );
   });
 
   it('names the revision probe when only it was denied', () => {
@@ -317,12 +518,6 @@ describe('controlPlaneStatus', () => {
       deploymentErrors: forbidden,
     });
     expect(result.unknown).toBe(false);
-  });
-
-  it('treats only Forbidden as a denied lookup', () => {
-    expect(controlPlaneStatus({ ...missing, deploymentErrors: [{ status: 500 }] }).unknown).toBe(
-      false
-    );
   });
 });
 

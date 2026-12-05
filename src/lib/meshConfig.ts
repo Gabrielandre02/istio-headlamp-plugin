@@ -45,6 +45,8 @@ export interface MeshConfigResult {
    * config elsewhere would go unseen.
    */
   rootVerified: boolean;
+  /** The namespace istiod runs in was found, not the `istio-system` fallback. */
+  namespaceKnown: boolean;
 }
 
 export function useMeshConfig(): MeshConfigResult {
@@ -66,6 +68,7 @@ export function useMeshConfig(): MeshConfigResult {
         loading: namespaceLoading || !error,
         error,
         rootVerified,
+        namespaceKnown,
       };
     }
 
@@ -82,8 +85,9 @@ export function useMeshConfig(): MeshConfigResult {
       error,
       // Per-revision mesh configs that disagree on the root leave it open.
       rootVerified: rootVerified && meshRootsAgree(configMaps as any[], namespace),
+      namespaceKnown,
     };
-  }, [namespace, namespaceLoading, configMaps, error, rootVerified]);
+  }, [namespace, namespaceLoading, namespaceKnown, configMaps, error, rootVerified]);
 }
 
 export { isForbidden } from './access';

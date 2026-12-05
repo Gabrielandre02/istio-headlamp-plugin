@@ -9,7 +9,7 @@ import { useMeshStatus } from '../lib/detect';
 import { USE_WAYPOINT, WAYPOINT_FOR } from '../lib/labels';
 import { resolveWaypoint } from '../lib/mesh';
 import { AuthorizationPolicy } from '../resources/security';
-import { WaypointSection, waypointsEmptyText } from './Overview';
+import { DataPlaneUnknownReasons, WaypointSection, waypointsEmptyText } from './Overview';
 
 /**
  * One coverage cell: what was found, and whether the list behind it was
@@ -60,14 +60,8 @@ interface Coverage {
  * do with kubectl, so it belongs in the UI.
  */
 export function WaypointsPage() {
-  const {
-    waypoints,
-    ambientEnabled,
-    ztunnelUnknown,
-    dataPlaneForbiddenNamespaces,
-    loading,
-    gatewayListState,
-  } = useMeshStatus();
+  const status = useMeshStatus();
+  const { waypoints, ambientEnabled, ztunnelUnknown, loading, gatewayListState } = status;
   const nsQuery = K8s.ResourceClasses.Namespace.useList();
   const svcQuery = K8s.ResourceClasses.Service.useList();
   const apQuery = AuthorizationPolicy.useList();
@@ -130,11 +124,14 @@ export function WaypointsPage() {
     return (
       <SectionBox title="Waypoints">
         <Alert severity="info">
-          {loading
-            ? 'Checking whether ambient mode is installed…'
-            : `Cannot determine whether ambient mode is installed. DaemonSet access was denied in ${
-                dataPlaneForbiddenNamespaces.join(', ') || 'one or more namespaces'
-              }.`}
+          {loading ? (
+            'Checking whether ambient mode is installed…'
+          ) : (
+            <>
+              Cannot determine whether ambient mode is installed:{' '}
+              <DataPlaneUnknownReasons gap={status} />.
+            </>
+          )}
         </Alert>
       </SectionBox>
     );

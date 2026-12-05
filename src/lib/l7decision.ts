@@ -175,8 +175,8 @@ export interface L7Inputs {
    * knowing, so the two cannot share a flag.
    */
   ambientUnknown?: boolean;
-  /** Namespaces the DaemonSet listing was refused in, to name in the reason. */
-  ambientUnknownNamespaces?: string[];
+  /** Why ztunnel could not be confirmed, as clauses for the reason. */
+  ambientUnknownReasons?: string[];
   loading: boolean;
   waypoints: Array<{
     metadata: {
@@ -226,6 +226,11 @@ export interface L7Inputs {
    * Unset means confirmed, for callers that know the root.
    */
   rootVerified?: boolean;
+  /**
+   * The namespace istiod runs in was not found, which is why the root could
+   * not be confirmed: its mesh config was never located.
+   */
+  controlPlaneNamespaceUnknown?: boolean;
   /**
    * Which proxies the cluster's istiod hands trust domains to
    * ({@link trustDomainSupport}). Unset counts as `unknown`.
@@ -300,8 +305,11 @@ function selectorCoverage(
     return {
       state: 'unknown',
       requirements,
-      reason:
-        'the mesh root namespace is not confirmed (mesh config not readable, or its revisions disagree), so whether this policy applies mesh-wide is unknown',
+      reason: `the mesh root namespace is not confirmed (${
+        inputs.controlPlaneNamespaceUnknown
+          ? 'the namespace istiod runs in could not be found, so its mesh config could not be read'
+          : 'mesh config not readable, or its revisions disagree'
+      }), so whether this policy applies mesh-wide is unknown`,
     };
   }
 
@@ -480,12 +488,12 @@ export function isDryRun(value: string | undefined): boolean {
 
 /** ztunnel's DaemonSet could not be read, so ambient mode is not known. */
 function ambientUnconfirmed(inputs: L7Inputs, requirements: string[]): L7Coverage {
-  const where = (inputs.ambientUnknownNamespaces ?? []).join(', ');
+  const why = (inputs.ambientUnknownReasons ?? []).join('; ');
   return {
     state: 'unknown',
     requirements,
-    reason: where
-      ? `cannot list DaemonSets in ${where}, so ambient mode is unconfirmed`
+    reason: why
+      ? `ambient mode could not be confirmed: ${why}`
       : 'ambient mode could not be confirmed',
   };
 }
@@ -611,11 +619,6 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
     return selectorCoverage(policy, inputs, requirements, action);
   }
 
-  // An unread ztunnel is not a sidecar mesh. Answering "enforced by sidecars"
-  // here would reassure someone whose ambient mesh has ztunnel denying this
-  // policy outright.
-  if (ambientUnknown) return ambientUnconfirmed(inputs, requirements);
-
   const policyNs = policy.metadata.namespace;
 
   const targets = policy.targetRefs;
@@ -652,6 +655,12 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
       reason: 'the Gateway list needed to verify waypoint attachment is unavailable',
     };
   }
+
+  // An unread ztunnel is not a sidecar mesh. Answering "enforced by sidecars"
+  // here would reassure someone whose ambient mesh has ztunnel denying this
+  // policy outright. A Gateway target is enforced by the Gateway's own proxy,
+  // ztunnel or not, so its references are still checked.
+  if (ambientUnknown && kinds[0] === 'Service') return ambientUnconfirmed(inputs, requirements);
 
   if (!ambientEnabled && kinds[0] === 'Service') {
     return {

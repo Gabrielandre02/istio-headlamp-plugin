@@ -151,7 +151,7 @@ The plugin needs read access to:
 - **Istio APIs:** networking.istio.io, security.istio.io, telemetry.istio.io, extensions.istio.io
 - **Gateway API:** Gateway objects
 - **Kubernetes resources:** Namespaces, Services, Pods, Deployments and DaemonSets (ztunnel and istio-cni are looked up in the control-plane namespace, `istio-system` and `kube-system`)
-- **Optional:** Deployments across namespaces, to find the istiod control-plane namespace (such as `aks-istio-system` on the AKS add-on; falls back to `istio-system`)
+- **Optional:** Deployments across namespaces, to find the istiod control-plane namespace (such as `aks-istio-system` on the AKS add-on; falls back to `istio-system`). Without them, unless istiod is found in `istio-system`, a ztunnel or istio-cni not found in `istio-system` or `kube-system` is shown as "cannot determine" rather than absent, since it may run next to istiod
 - **Optional:** ConfigMaps in that namespace, to find a custom mesh root namespace (falls back to the control-plane namespace). Without them, or when the per-revision mesh configs there name different roots, the root is unconfirmed: an ambient `AuthorizationPolicy` that may be mesh-wide is shown as "cannot determine" rather than judged for one namespace
 - **Optional:** MutatingWebhookConfigurations (cluster-scoped), to confirm that a sidecar injector selects a namespace. Without them, namespace labels alone decide sidecar mode, and the page says "sidecars, not verified"
 - **Optional:** ControlPlaneRevisions (`mesh.cloud.google.com`) in `istio-system`, to recognise a GKE managed control plane (if that read is denied and no istiod is found, the overview says it cannot determine the control plane)

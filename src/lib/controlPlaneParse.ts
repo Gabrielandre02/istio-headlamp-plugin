@@ -76,6 +76,126 @@ export function dataPlaneResourceUnknown(
   return !resourceFound && (errors ?? []).some(error => Boolean(error) && error?.status !== 404);
 }
 
+/** What `useMeshStatus` reads before it can say whether ztunnel and istio-cni exist. */
+export interface DataPlaneInputs {
+  /** The cluster-wide istiod lookup that picks the control-plane namespace. */
+  discovery: ListState;
+  /**
+   * An istiod was found, by that lookup or in the Deployment list of the
+   * namespace it settled on. With the lookup incomplete that namespace is
+   * `istio-system`, which wins whenever istiod runs there, so finding one
+   * there settles the namespace as well.
+   */
+  istiodFound: boolean;
+  /** The Deployment list of the namespace the lookup settled on. */
+  istiodList: ListState;
+  daemonSetsLoading: boolean;
+  daemonSetErrors: ({ status?: number } | null | undefined)[] | null | undefined;
+  ztunnelFound: boolean;
+  cniFound: boolean;
+}
+
+export interface DataPlaneStatus {
+  /** The DaemonSets, or the namespace to read them in, are still being looked up. */
+  loading: boolean;
+  /** No ztunnel was found, but the search could have missed it. */
+  ztunnelUnknown: boolean;
+  /** No istio-cni was found, but the search could have missed it. */
+  cniUnknown: boolean;
+  /**
+   * The control-plane namespace was not found, so ztunnel and istio-cni were
+   * looked for only in the fallback namespaces.
+   */
+  namespaceUnconfirmed: boolean;
+  /** Listing DaemonSets failed in at least one of the namespaces searched. */
+  listFailed: boolean;
+}
+
+/**
+ * Whether a missing ztunnel or istio-cni is absent or only unseen. They are
+ * looked for next to istiod, so a search that never learnt where istiod runs
+ * proves nothing by coming back empty, however cleanly the fallback
+ * namespaces answered. A DaemonSet that was found is found either way.
+ */
+export function dataPlaneStatus(inputs: DataPlaneInputs): DataPlaneStatus {
+  const namespaceKnown = controlPlaneNamespaceKnown(inputs.istiodFound, inputs.discovery);
+  // Until the lookup answers the fallback is being searched, and an empty
+  // answer there would flash "unknown" before the real namespace is read.
+  const namespacePending =
+    !namespaceKnown && (inputs.discovery === 'loading' || inputs.istiodList === 'loading');
+  const loading = inputs.daemonSetsLoading || namespacePending;
+  const unknown = (found: boolean) =>
+    !loading &&
+    (dataPlaneResourceUnknown(inputs.daemonSetErrors, found) || (!found && !namespaceKnown));
+  return {
+    loading,
+    ztunnelUnknown: unknown(inputs.ztunnelFound),
+    cniUnknown: unknown(inputs.cniFound),
+    namespaceUnconfirmed: !namespaceKnown,
+    listFailed: dataPlaneResourceUnknown(inputs.daemonSetErrors, false),
+  };
+}
+
+/** What `useMeshStatus` reports about a data-plane search that may have missed something. */
+export interface DataPlaneGap {
+  dataPlaneNamespaceUnconfirmed: boolean;
+  dataPlaneListFailed: boolean;
+  /** The namespaces the DaemonSets were listed in. */
+  dataPlaneNamespaces: string[];
+  /** Those of them that refused the list. */
+  dataPlaneForbiddenNamespaces: string[];
+}
+
+/** One cause, with the namespaces it names kept apart so a page can set them as code. */
+export interface DataPlaneUnknownReason {
+  /** Reads on into `namespaces`, when there are any. */
+  text: string;
+  namespaces: string[];
+}
+
+/**
+ * Why a missing ztunnel or istio-cni could not be confirmed, as clauses to
+ * follow "could not be confirmed:". Being refused DaemonSets and not finding
+ * istiod's namespace are fixed by different permissions, so each is named,
+ * in the same order as {@link dataPlaneUnknownDetail}.
+ */
+export function dataPlaneUnknownReasons(gap: DataPlaneGap): DataPlaneUnknownReason[] {
+  const reasons: DataPlaneUnknownReason[] = [];
+  if (gap.dataPlaneListFailed) {
+    reasons.push(
+      gap.dataPlaneForbiddenNamespaces.length > 0
+        ? { text: 'DaemonSet access was denied in ', namespaces: gap.dataPlaneForbiddenNamespaces }
+        : { text: 'DaemonSets could not be listed in one or more namespaces', namespaces: [] }
+    );
+  }
+  if (gap.dataPlaneNamespaceUnconfirmed) {
+    reasons.push({
+      text: 'the namespace istiod runs in could not be found (the cluster-wide Deployment list failed), so DaemonSets were looked for only in ',
+      namespaces: gap.dataPlaneNamespaces,
+    });
+  }
+  return reasons;
+}
+
+/** The same clauses as plain text. */
+export function dataPlaneUnknownReasonText(gap: DataPlaneGap): string[] {
+  return dataPlaneUnknownReasons(gap).map(r => r.text + r.namespaces.join(', '));
+}
+
+/** The same, short enough for a stat card. */
+export function dataPlaneUnknownDetail(gap: DataPlaneGap): string {
+  return [
+    gap.dataPlaneListFailed
+      ? gap.dataPlaneForbiddenNamespaces.length > 0
+        ? `Access denied in ${gap.dataPlaneForbiddenNamespaces.join(', ')}`
+        : 'DaemonSet listing failed'
+      : '',
+    gap.dataPlaneNamespaceUnconfirmed ? 'istiod namespace not found' : '',
+  ]
+    .filter(Boolean)
+    .join('; ');
+}
+
 /** A Google-managed control plane, from a Cloud Service Mesh `ControlPlaneRevision`. */
 export interface ManagedControlPlane {
   /** Revision name, which is also the channel: `asm-managed`, `asm-managed-rapid`, ... */
@@ -146,8 +266,10 @@ export interface ControlPlaneInputs {
   managedFound: boolean;
   /** The cluster-wide istiod lookup is still running. */
   namespaceLoading: boolean;
-  /** The cluster-wide istiod lookup found nothing and was denied somewhere. */
+  /** The cluster-wide istiod lookup found nothing and failed somewhere. */
   namespaceUnknown: boolean;
+  /** The cluster-wide istiod lookup was refused with a 403. */
+  namespaceDenied: boolean;
   deploymentsLoading: boolean;
   deploymentErrors: ({ status?: number } | null | undefined)[] | null | undefined;
   revisions: 'pending' | 'forbidden' | 'settled';
@@ -162,9 +284,15 @@ export function controlPlaneStatus(inputs: ControlPlaneInputs): {
   loading: boolean;
   unknown: boolean;
   managedUnknown: boolean;
+  /** A Deployment lookup was refused, rather than only failing. */
+  denied: boolean;
 } {
-  const deploymentsForbidden =
-    inputs.namespaceUnknown || (inputs.deploymentErrors ?? []).some(error => error?.status === 403);
+  const deploymentErrors = inputs.deploymentErrors ?? [];
+  // A 500 or a dropped request hides an istiod as well as a 403 does; only
+  // the wording differs.
+  const deploymentsFailed =
+    inputs.namespaceUnknown ||
+    deploymentErrors.some(error => Boolean(error) && error?.status !== 404);
   const revisionsForbidden = inputs.revisions === 'forbidden';
   return {
     // The revisions only matter without an istiod; do not hold a regular
@@ -174,8 +302,9 @@ export function controlPlaneStatus(inputs: ControlPlaneInputs): {
       inputs.deploymentsLoading ||
       (!inputs.istiodFound && inputs.revisions === 'pending'),
     unknown:
-      !inputs.istiodFound && !inputs.managedFound && (deploymentsForbidden || revisionsForbidden),
-    managedUnknown: revisionsForbidden && !deploymentsForbidden,
+      !inputs.istiodFound && !inputs.managedFound && (deploymentsFailed || revisionsForbidden),
+    managedUnknown: revisionsForbidden && !deploymentsFailed,
+    denied: inputs.namespaceDenied || deploymentErrors.some(error => error?.status === 403),
   };
 }
 

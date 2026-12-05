@@ -1,7 +1,7 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { listState } from './access';
 import { trustDomainConditionPaths, trustDomainSupport } from './analyze';
-import { istiodVersion } from './controlPlaneParse';
+import { dataPlaneUnknownReasonText, istiodVersion } from './controlPlaneParse';
 import { useMeshStatus } from './detect';
 import { useSidecarInjectors } from './injection';
 import { L7Subject, resolveL7Coverage } from './l7decision';
@@ -17,10 +17,10 @@ export { resolveL7Coverage } from './l7decision';
  * Headlamp imports, so it can be tested against the failure cases.
  */
 export function useL7Coverage(policy: L7Subject) {
+  const meshStatus = useMeshStatus();
   const {
     ambientEnabled,
     ztunnelUnknown,
-    dataPlaneForbiddenNamespaces,
     waypoints,
     gateways,
     gatewayUnknown,
@@ -28,9 +28,14 @@ export function useL7Coverage(policy: L7Subject) {
     loading,
     istiod,
     istiodListState,
-  } = useMeshStatus();
+  } = meshStatus;
   const [namespaces, namespacesError] = K8s.ResourceClasses.Namespace.useList();
-  const { rootNamespace, rootVerified, loading: meshConfigLoading } = useMeshConfig();
+  const {
+    rootNamespace,
+    rootVerified,
+    namespaceKnown,
+    loading: meshConfigLoading,
+  } = useMeshConfig();
   // Only a selector in the confirmed root crosses namespaces, so only then are
   // Pods read, and only the matching ones in the policy's own cluster. Hooks
   // cannot be skipped, so any other policy asks its own namespace for a label
@@ -69,7 +74,7 @@ export function useL7Coverage(policy: L7Subject) {
     trustDomainSupport: istiodTrustDomainSupport(istiod),
     ambientEnabled,
     ambientUnknown: ztunnelUnknown,
-    ambientUnknownNamespaces: dataPlaneForbiddenNamespaces,
+    ambientUnknownReasons: dataPlaneUnknownReasonText(meshStatus),
     // A list still on its way is not an unreadable one; null means both
     // below, so wait for it rather than report "could not be read". The
     // injectors and the mesh config decide the data plane and whether the
@@ -95,6 +100,7 @@ export function useL7Coverage(policy: L7Subject) {
     injectors,
     rootNamespace,
     rootVerified,
+    controlPlaneNamespaceUnknown: !namespaceKnown,
   });
 }
 

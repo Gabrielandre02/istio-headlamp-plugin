@@ -519,7 +519,7 @@ describe('an unread ztunnel', () => {
     ...READY,
     ambientEnabled: false,
     ambientUnknown: true,
-    ambientUnknownNamespaces: ['kube-system'],
+    ambientUnknownReasons: ['DaemonSet access was denied in kube-system'],
   };
 
   it('is not reported as a sidecar mesh', () => {
@@ -529,6 +529,24 @@ describe('an unread ztunnel', () => {
   it('names the namespace it could not read', () => {
     const result = resolveL7Coverage(policy(), unreadable);
     expect(result.state === 'unknown' && result.reason).toContain('kube-system');
+  });
+
+  // The Gateway's own proxy enforces it whether or not ztunnel runs, so the
+  // reference is still checked rather than hidden behind "unconfirmed".
+  it('still checks a Gateway target', () => {
+    expect(
+      resolveL7Coverage(
+        policy({ targetRefs: [{ kind: 'Gateway', name: 'missing-gw' }] }),
+        unreadable
+      )
+    ).toMatchObject({ state: 'dangling', targetKind: 'Gateway' });
+    expect(
+      resolveL7Coverage(policy({ targetRefs: [{ kind: 'Gateway', name: 'shop-ingress' }] }), {
+        ...unreadable,
+        gateways: [waypoint('shop-ingress', 'shop', 'gw-uid')],
+        waypoints: [],
+      })
+    ).toMatchObject({ state: 'covered', through: 'gateway' });
   });
 
   it('still classifies selector policies without L7 requirements as L4', () => {
@@ -726,7 +744,7 @@ describe('selector policy edge cases', () => {
       ...READY,
       ambientEnabled: false,
       ambientUnknown: true,
-      ambientUnknownNamespaces: ['kube-system'],
+      ambientUnknownReasons: ['DaemonSet access was denied in kube-system'],
     });
     expect(result.state).toBe('unknown');
     expect(result.state === 'unknown' && result.reason).toContain('kube-system');
@@ -1197,6 +1215,19 @@ describe('review follow-ups', () => {
         namespaces: SIDECAR_NS,
       }).state
     ).toBe('sidecar');
+  });
+
+  it('names a failed istiod lookup as why the root is unconfirmed', () => {
+    const unconfirmed = { ...READY, ambientUnknown: true, rootVerified: false };
+    const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
+      ...unconfirmed,
+      controlPlaneNamespaceUnknown: true,
+    });
+    expect(result.state === 'unknown' && result.reason).toContain(
+      'the namespace istiod runs in could not be found'
+    );
+    const other = resolveL7Coverage(selectorPolicy('DENY', [paths]), unconfirmed);
+    expect(other.state === 'unknown' && other.reason).toContain('mesh config not readable');
   });
 
   it('still needs the root namespace while ambient mode is unconfirmed', () => {
