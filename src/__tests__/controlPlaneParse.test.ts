@@ -3,6 +3,7 @@ import {
   ControlPlaneInputs,
   controlPlaneNamespace,
   controlPlaneNamespaceKnown,
+  controlPlaneNamespaces,
   controlPlaneStatus,
   crdState,
   DataPlaneGap,
@@ -14,14 +15,27 @@ import {
   dataPlaneUnknownReasons,
   dataPlaneUnknownReasonText,
   forbiddenDataPlaneNamespaces,
+  hasRunningIstiod,
   isIstiod,
+  isRunningIstiod,
+  istiodDeploymentSummary,
+  istiodNamespaces,
   istiodVersion,
+  istiodVersions,
   managedControlPlanes,
   managedLookup,
   managedStatusNote,
+  preferRunningIstiods,
+  runningMeshConfigNames,
+  stoppedMeshConfigNames,
 } from '../lib/controlPlaneParse';
 
-const istiod = (namespace: string, name = 'istiod') => ({ metadata: { name, namespace } });
+// No replica count: read as 1, the count the API server would have set.
+const istiod = (namespace: string, name = 'istiod') => ({
+  metadata: { name, namespace },
+  spec: {} as { replicas?: number },
+});
+const scaledTo = (replicas: number, d: ReturnType<typeof istiod>) => ({ ...d, spec: { replicas } });
 
 describe('controlPlaneNamespace', () => {
   it('uses the namespace istiod runs in', () => {
@@ -42,10 +56,321 @@ describe('controlPlaneNamespace', () => {
   it('falls back to istio-system when no istiod is found', () => {
     expect(controlPlaneNamespace([])).toBe('istio-system');
   });
+
+  // An istiod left in istio-system after moving the control plane (#62).
+  it('passes over an istiod scaled to zero in istio-system', () => {
+    expect(controlPlaneNamespace([scaledTo(0, istiod('istio-system')), istiod('mesh-live')])).toBe(
+      'mesh-live'
+    );
+    expect(
+      controlPlaneNamespace([scaledTo(0, istiod('istio-system')), scaledTo(2, istiod('mesh-live'))])
+    ).toBe('mesh-live');
+  });
+
+  it('passes over a scaled-down istiod that would sort first', () => {
+    expect(controlPlaneNamespace([scaledTo(0, istiod('mesh-a')), istiod('mesh-b')])).toBe('mesh-b');
+  });
+
+  it('still prefers istio-system among running istiods', () => {
+    expect(
+      controlPlaneNamespace([
+        scaledTo(0, istiod('a-mesh')),
+        istiod('b-mesh'),
+        istiod('istio-system'),
+      ])
+    ).toBe('istio-system');
+  });
+
+  it('counts a revision scaled to zero next to a running one by the running one', () => {
+    expect(
+      controlPlaneNamespace([
+        scaledTo(0, istiod('istio-system', 'istiod-1-29')),
+        istiod('istio-system', 'istiod-1-30'),
+        istiod('mesh-a'),
+      ])
+    ).toBe('istio-system');
+  });
+
+  it('keeps the old choice when every istiod is scaled to zero', () => {
+    expect(
+      controlPlaneNamespace([scaledTo(0, istiod('mesh-a')), scaledTo(0, istiod('istio-system'))])
+    ).toBe('istio-system');
+    expect(
+      controlPlaneNamespace([scaledTo(0, istiod('mesh-b')), scaledTo(0, istiod('mesh-a'))])
+    ).toBe('mesh-a');
+  });
+});
+
+describe('isRunningIstiod', () => {
+  it('reads spec.replicas above zero as running', () => {
+    expect(isRunningIstiod(scaledTo(1, istiod('istio-system')))).toBe(true);
+    expect(isRunningIstiod(scaledTo(3, istiod('istio-system')))).toBe(true);
+  });
+
+  it('reads zero replicas as not running', () => {
+    expect(isRunningIstiod(scaledTo(0, istiod('istio-system')))).toBe(false);
+  });
+
+  // The API server defaults replicas to 1; only hand-made objects lack it.
+  it('counts a Deployment without a replica count as running', () => {
+    expect(isRunningIstiod({})).toBe(true);
+    expect(isRunningIstiod({ spec: {} })).toBe(true);
+    expect(isRunningIstiod({ spec: { replicas: null } })).toBe(true);
+    expect(isRunningIstiod({ spec: null })).toBe(true);
+  });
+});
+
+describe('isRunningIstiod while scaling down', () => {
+  // Its old Pods can still serve proxies until they are gone.
+  it('counts one scaled to zero while Pods are left', () => {
+    expect(isRunningIstiod({ spec: { replicas: 0 }, status: { replicas: 1 } })).toBe(true);
+    expect(isRunningIstiod({ spec: { replicas: 0 }, status: { replicas: 0 } })).toBe(false);
+    expect(isRunningIstiod({ spec: { replicas: 0 }, status: {} })).toBe(false);
+    expect(isRunningIstiod({ spec: { replicas: 0 }, status: null })).toBe(false);
+  });
+});
+
+describe('isRunningIstiod on raw JSON', () => {
+  // useMeshStatus hands pages Headlamp objects, whose JSON sits in jsonData.
+  it('reads the replica count from jsonData.spec', () => {
+    expect(isRunningIstiod({ jsonData: { spec: { replicas: 0 } } })).toBe(false);
+    expect(isRunningIstiod({ jsonData: { spec: { replicas: 2 } } })).toBe(true);
+    expect(isRunningIstiod({ jsonData: {} })).toBe(true);
+  });
+
+  it('reads the Pods left from jsonData.status', () => {
+    expect(isRunningIstiod({ jsonData: { spec: { replicas: 0 }, status: { replicas: 2 } } })).toBe(
+      true
+    );
+  });
+});
+
+describe('preferRunningIstiods', () => {
+  it('keeps only the running istiods', () => {
+    const stale = scaledTo(0, istiod('istio-system', 'istiod-1-29'));
+    const live = istiod('istio-system', 'istiod-1-30');
+    expect(preferRunningIstiods([stale, live])).toEqual([live]);
+  });
+
+  it('keeps every istiod when all are scaled to zero', () => {
+    const all = [scaledTo(0, istiod('mesh-a')), scaledTo(0, istiod('mesh-b'))];
+    expect(preferRunningIstiods(all)).toEqual(all);
+    expect(preferRunningIstiods([])).toEqual([]);
+  });
+});
+
+describe('controlPlaneNamespaces', () => {
+  it('lists every namespace a running istiod is in, once and sorted', () => {
+    expect(
+      controlPlaneNamespaces([
+        istiod('mesh-b'),
+        istiod('mesh-a', 'istiod-1-29'),
+        istiod('mesh-a', 'istiod-1-30'),
+        scaledTo(0, istiod('istio-system')),
+      ])
+    ).toEqual(['mesh-a', 'mesh-b']);
+  });
+
+  it('lists the scaled-down ones when nothing runs', () => {
+    expect(controlPlaneNamespaces([scaledTo(0, istiod('mesh-a'))])).toEqual(['mesh-a']);
+    expect(controlPlaneNamespaces([])).toEqual([]);
+  });
+});
+
+describe('istiodNamespaces', () => {
+  // ztunnel can stay next to the istiod left behind when the control plane moves.
+  it('lists every namespace an istiod is in, scaled to zero or not, once and sorted', () => {
+    expect(
+      istiodNamespaces([
+        istiod('mesh-b'),
+        scaledTo(0, istiod('mesh-a')),
+        istiod('mesh-b', 'istiod-canary'),
+      ])
+    ).toEqual(['mesh-a', 'mesh-b']);
+    expect(istiodNamespaces([])).toEqual([]);
+  });
+});
+
+describe('istiodDeploymentSummary', () => {
+  it('counts the deployments', () => {
+    expect(istiodDeploymentSummary([istiod('istio-system')])).toEqual({
+      text: '1 istiod deployment',
+      stopped: false,
+    });
+    expect(istiodDeploymentSummary([])).toEqual({ text: '0 istiod deployments', stopped: false });
+  });
+
+  it('names the ones scaled to zero next to running ones', () => {
+    expect(
+      istiodDeploymentSummary([
+        scaledTo(0, istiod('istio-system', 'istiod-1-29')),
+        istiod('istio-system', 'istiod-1-30'),
+      ])
+    ).toEqual({ text: '2 istiod deployments, 1 scaled to zero', stopped: false });
+  });
+
+  it('calls a control plane with every istiod scaled to zero stopped', () => {
+    expect(istiodDeploymentSummary([scaledTo(0, istiod('istio-system'))])).toEqual({
+      text: '1 istiod deployment, scaled to zero',
+      stopped: true,
+    });
+    expect(istiodDeploymentSummary([scaledTo(0, istiod('a')), scaledTo(0, istiod('b'))])).toEqual({
+      text: '2 istiod deployments, all scaled to zero',
+      stopped: true,
+    });
+  });
+});
+
+describe('stoppedMeshConfigNames', () => {
+  const rev = (
+    name: string,
+    revision: string | undefined,
+    replicas: number,
+    namespace = 'istio-system'
+  ) => ({
+    metadata: { name, namespace, labels: revision ? { 'istio.io/rev': revision } : {} },
+    spec: { replicas },
+  });
+
+  // An upgrade that scaled the old revision down instead of removing it.
+  it('names the mesh config of a revision scaled to zero next to a running one', () => {
+    expect(
+      stoppedMeshConfigNames(
+        [rev('istiod-1-29', '1-29', 0), rev('istiod-1-30', '1-30', 1)],
+        'istio-system'
+      )
+    ).toEqual(['istio-1-29']);
+  });
+
+  it('keeps a revision with any running istiod', () => {
+    expect(
+      stoppedMeshConfigNames(
+        [rev('istiod-1-30', '1-30', 0), rev('istiod-1-30-b', '1-30', 1)],
+        'istio-system'
+      )
+    ).toEqual([]);
+  });
+
+  // The usual canary upgrade: the unrevisioned install scaled down after
+  // moving to a revision; its `istio` ConfigMap would otherwise be picked first.
+  it('names the istio ConfigMap of a default revision scaled to zero', () => {
+    expect(
+      stoppedMeshConfigNames(
+        [rev('istiod', 'default', 0), rev('istiod-1-30', '1-30', 1)],
+        'istio-system'
+      )
+    ).toEqual(['istio']);
+    expect(
+      stoppedMeshConfigNames(
+        [rev('istiod', undefined, 0), rev('istiod-1-30', '1-30', 1)],
+        'istio-system'
+      )
+    ).toEqual(['istio']);
+  });
+
+  it('keeps a ConfigMap a running istiod merges in as SHARED_MESH_CONFIG', () => {
+    const shared = {
+      ...rev('istiod-1-30', '1-30', 1),
+      spec: {
+        replicas: 1,
+        template: {
+          spec: { containers: [{ env: [{ name: 'SHARED_MESH_CONFIG', value: 'istio' }] }] },
+        },
+      },
+    };
+    expect(stoppedMeshConfigNames([rev('istiod', 'default', 0), shared], 'istio-system')).toEqual(
+      []
+    );
+  });
+
+  // The value cannot be read from the Deployment, so it may name any of them.
+  it('names nothing when a running istiod takes SHARED_MESH_CONFIG from elsewhere', () => {
+    const withContainer = (container: any) => ({
+      ...rev('istiod-1-30', '1-30', 1),
+      spec: { replicas: 1, template: { spec: { containers: [container] } } },
+    });
+    const valueFrom = withContainer({
+      env: [
+        {
+          name: 'SHARED_MESH_CONFIG',
+          valueFrom: { configMapKeyRef: { name: 'settings', key: 'shared' } },
+        },
+      ],
+    });
+    const envFrom = withContainer({ envFrom: [{ configMapRef: { name: 'settings' } }] });
+    expect(
+      stoppedMeshConfigNames([rev('istiod', 'default', 0), valueFrom], 'istio-system')
+    ).toEqual([]);
+    expect(stoppedMeshConfigNames([rev('istiod', 'default', 0), envFrom], 'istio-system')).toEqual(
+      []
+    );
+  });
+
+  it('names nothing when no istiod runs there', () => {
+    expect(stoppedMeshConfigNames([rev('istiod-1-29', '1-29', 0)], 'istio-system')).toEqual([]);
+    expect(stoppedMeshConfigNames([], 'istio-system')).toEqual([]);
+  });
+
+  it('looks only at the namespace the mesh config is read from', () => {
+    expect(
+      stoppedMeshConfigNames(
+        [rev('istiod-1-29', '1-29', 0, 'mesh-old'), rev('istiod-1-30', '1-30', 1)],
+        'istio-system'
+      )
+    ).toEqual([]);
+  });
+});
+
+describe('runningMeshConfigNames', () => {
+  const rev = (
+    name: string,
+    revision: string | undefined,
+    replicas: number,
+    namespace = 'istio-system'
+  ) => ({
+    metadata: { name, namespace, labels: revision ? { 'istio.io/rev': revision } : {} },
+    spec: { replicas },
+  });
+
+  it('names the mesh configs the running istiods in the namespace read', () => {
+    expect(
+      runningMeshConfigNames(
+        [
+          rev('istiod', undefined, 1),
+          rev('istiod-1-29', '1-29', 0),
+          rev('istiod-1-30', '1-30', 2),
+          rev('istiod-1-31', '1-31', 1, 'mesh-b'),
+        ],
+        'istio-system'
+      )
+    ).toEqual(['istio', 'istio-1-30']);
+    expect(runningMeshConfigNames([], 'istio-system')).toEqual([]);
+  });
+});
+
+describe('hasRunningIstiod', () => {
+  it('finds a running istiod among the Deployments', () => {
+    expect(hasRunningIstiod([istiod('istio-system')])).toBe(true);
+    expect(
+      hasRunningIstiod([
+        scaledTo(0, istiod('istio-system', 'istiod-1-29')),
+        scaledTo(1, istiod('istio-system', 'istiod-1-30')),
+      ])
+    ).toBe(true);
+  });
+
+  it('does not count an istiod scaled to zero', () => {
+    expect(hasRunningIstiod([scaledTo(0, istiod('istio-system'))])).toBe(false);
+    expect(hasRunningIstiod([])).toBe(false);
+  });
+
+  it('does not count a running Deployment that is not istiod', () => {
+    expect(hasRunningIstiod([scaledTo(1, istiod('istio-system', 'prometheus'))])).toBe(false);
+  });
 });
 
 describe('controlPlaneNamespaceKnown', () => {
-  it('knows the namespace istiod was found in, even if another scope failed', () => {
+  it('knows the namespace a running istiod was found in, even if another scope failed', () => {
     expect(controlPlaneNamespaceKnown(true, 'complete')).toBe(true);
     expect(controlPlaneNamespaceKnown(true, 'partial')).toBe(true);
   });
@@ -72,7 +397,7 @@ describe('dataPlaneStatus', () => {
   // answered and held no istiod, ztunnel or istio-cni.
   const undiscovered: DataPlaneInputs = {
     discovery: 'unreadable',
-    istiodFound: false,
+    runningIstiodFound: false,
     istiodList: 'complete',
     daemonSetsLoading: false,
     daemonSetErrors: [],
@@ -116,9 +441,20 @@ describe('dataPlaneStatus', () => {
   // istio-system wins discovery whenever istiod runs there, so finding one in
   // the fallback settles the namespace the failed lookup could not.
   it('settles the namespace by an istiod found in istio-system', () => {
-    const status = dataPlaneStatus({ ...undiscovered, istiodFound: true });
+    const status = dataPlaneStatus({ ...undiscovered, runningIstiodFound: true });
     expect(status.namespaceUnconfirmed).toBe(false);
     expect(status.ztunnelUnknown).toBe(false);
+  });
+
+  // An istiod left in istio-system at zero replicas loses to a live one
+  // elsewhere, which the failed lookup could have missed (#62).
+  it('does not settle it by an istiod scaled to zero in istio-system', () => {
+    const status = dataPlaneStatus({
+      ...undiscovered,
+      runningIstiodFound: hasRunningIstiod([scaledTo(0, istiod('istio-system'))]),
+    });
+    expect(status.namespaceUnconfirmed).toBe(true);
+    expect(status.ztunnelUnknown).toBe(true);
   });
 
   it('does not settle it when istio-system could not be listed either', () => {
@@ -264,6 +600,21 @@ describe('dataPlaneNamespaces', () => {
 
   it('lists kube-system once when istiod runs there', () => {
     expect(dataPlaneNamespaces('kube-system')).toEqual(['kube-system', 'istio-system']);
+  });
+
+  // Two control planes in their own namespaces: ztunnel may sit next to either.
+  it('also looks next to every other running istiod', () => {
+    expect(dataPlaneNamespaces('mesh-a', ['mesh-a', 'mesh-b'])).toEqual([
+      'mesh-a',
+      'mesh-b',
+      'istio-system',
+      'kube-system',
+    ]);
+    expect(dataPlaneNamespaces('istio-system', ['istio-system', 'mesh-b'])).toEqual([
+      'istio-system',
+      'mesh-b',
+      'kube-system',
+    ]);
   });
 });
 
@@ -548,5 +899,49 @@ describe('istiodVersion', () => {
   it('has no version without an istiod or an image', () => {
     expect(istiodVersion([])).toBeUndefined();
     expect(istiodVersion(withImage(undefined))).toBeUndefined();
+  });
+
+  const revision = (image: string, replicas?: number) => ({
+    jsonData: { spec: { replicas, template: { spec: { containers: [{ image }] } } } },
+  });
+
+  // A revision left at zero replicas after an upgrade serves no proxy (#62).
+  it('reads the version of a running istiod before one scaled to zero', () => {
+    expect(
+      istiodVersion([revision('istio/pilot:1.29.8', 0), revision('istio/pilot:1.30.9', 1)])
+    ).toBe('1.30.9');
+  });
+
+  it('still reads one when every istiod is scaled to zero', () => {
+    expect(istiodVersion([revision('istio/pilot:1.29.8', 0)])).toBe('1.29.8');
+  });
+
+  // The old Pods still serve proxies until they are gone.
+  it('keeps the version of a revision still scaling down', () => {
+    const scalingDown = {
+      jsonData: {
+        spec: {
+          replicas: 0,
+          template: { spec: { containers: [{ image: 'istio/pilot:1.30.1' }] } },
+        },
+        status: { replicas: 1 },
+      },
+    };
+    expect(istiodVersions([scalingDown, revision('istio/pilot:1.30.9', 1)])).toEqual([
+      '1.30.1',
+      '1.30.9',
+    ]);
+  });
+
+  it('lists the versions of the running istiods only', () => {
+    expect(
+      istiodVersions([
+        revision('istio/pilot:1.29.8', 0),
+        revision('istio/pilot:1.30.9', 2),
+        revision('istio/pilot:1.31.5'),
+      ])
+    ).toEqual(['1.30.9', '1.31.5']);
+    expect(istiodVersions([revision('istio/pilot:1.29.8', 0)])).toEqual(['1.29.8']);
+    expect(istiodVersions([])).toEqual([]);
   });
 });

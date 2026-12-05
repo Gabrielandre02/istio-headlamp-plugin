@@ -25,6 +25,19 @@ describe('pickMeshConfigMap', () => {
   it('returns nothing when no ConfigMap holds a mesh config', () => {
     expect(pickMeshConfigMap([cm('istio-ca-root-cert')])).toBeUndefined();
   });
+
+  // An old revision left at zero replicas sorts first but configures nothing.
+  it('skips the mesh config of a revision scaled to zero', () => {
+    const maps = [cm('istio-1-29', 'rootNamespace: old-root'), cm('istio-1-30', 'a: 1')];
+    expect(pickMeshConfigMap(maps)?.metadata.name).toBe('istio-1-29');
+    expect(pickMeshConfigMap(maps, ['istio-1-29'])?.metadata.name).toBe('istio-1-30');
+  });
+
+  // A default install scaled down after a canary upgrade to a revision.
+  it('skips the istio ConfigMap of a default revision scaled to zero', () => {
+    const maps = [cm('istio', 'rootNamespace: old-root'), cm('istio-1-30', 'a: 1')];
+    expect(pickMeshConfigMap(maps, ['istio'])?.metadata.name).toBe('istio-1-30');
+  });
 });
 
 describe('parseMeshConfig', () => {
@@ -109,6 +122,52 @@ describe('meshRootsAgree', () => {
       meshRootsAgree(
         [cm('istio'), cm('istio-canary', 'rootNamespace: istio-system')],
         'istio-system'
+      )
+    ).toBe(true);
+  });
+
+  // Whether a running istiod still reads it is not always known
+  // (SHARED_MESH_CONFIG), so a stopped revision's root keeps the root open.
+  it('still compares the root of a revision scaled to zero', () => {
+    const maps = [
+      cm('istio-1-29', 'rootNamespace: old-root'),
+      cm('istio-1-30', 'rootNamespace: istio-system'),
+    ];
+    expect(meshRootsAgree(maps, 'istio-system')).toBe(false);
+    expect(meshRootsAgree(maps, 'istio-system', ['istio-1-29'])).toBe(false);
+  });
+
+  it('agrees when the stopped revision names the same root', () => {
+    const maps = [
+      cm('istio', 'rootNamespace: security'),
+      cm('istio-1-30', 'rootNamespace: security'),
+    ];
+    expect(meshRootsAgree(maps, 'istio-system', ['istio'])).toBe(true);
+  });
+
+  // A running revision with no mesh config uses the control-plane namespace.
+  it('compares the fallback root of a running revision without a mesh config', () => {
+    const maps = [
+      cm('istio', 'rootNamespace: istio-system'),
+      cm('istio-1-30', 'rootNamespace: security'),
+    ];
+    expect(meshRootsAgree(maps, 'istio-system', ['istio'], ['istio-1-30', 'istio-1-31'])).toBe(
+      false
+    );
+    expect(
+      meshRootsAgree(
+        [cm('istio-1-30', 'rootNamespace: security'), cm('istio-1-31')],
+        'istio-system',
+        [],
+        ['istio-1-30', 'istio-1-31']
+      )
+    ).toBe(false);
+    expect(
+      meshRootsAgree(
+        [cm('istio-1-30', 'rootNamespace: security')],
+        'istio-system',
+        [],
+        ['istio-1-30']
       )
     ).toBe(true);
   });

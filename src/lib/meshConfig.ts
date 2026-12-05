@@ -54,7 +54,12 @@ export function useMeshConfig(): MeshConfigResult {
     namespace,
     loading: namespaceLoading,
     known: namespaceKnown,
+    stoppedMeshConfigs,
+    runningMeshConfigs,
   } = useControlPlaneNamespace();
+  // Keyed by value: the lists are rebuilt whenever the lookup refreshes.
+  const stoppedKey = stoppedMeshConfigs.join(',');
+  const runningKey = runningMeshConfigs.join(',');
   const configMapQuery = K8s.ResourceClasses.ConfigMap.useList({ namespace });
   const [configMaps, error] = configMapQuery;
   const configMapState = listState(configMapQuery);
@@ -72,7 +77,9 @@ export function useMeshConfig(): MeshConfigResult {
       };
     }
 
-    const candidate = pickMeshConfigMap(configMaps as any[]);
+    const stopped = stoppedKey ? stoppedKey.split(',') : [];
+    const running = runningKey ? runningKey.split(',') : [];
+    const candidate = pickMeshConfigMap(configMaps as any[], stopped);
     const meshConfig = parseMeshConfig((candidate?.jsonData as any)?.data?.mesh);
 
     return {
@@ -84,10 +91,20 @@ export function useMeshConfig(): MeshConfigResult {
       loading: false,
       error,
       // Per-revision mesh configs that disagree on the root leave it open.
-      rootVerified: rootVerified && meshRootsAgree(configMaps as any[], namespace),
+      rootVerified:
+        rootVerified && meshRootsAgree(configMaps as any[], namespace, stopped, running),
       namespaceKnown,
     };
-  }, [namespace, namespaceLoading, namespaceKnown, configMaps, error, rootVerified]);
+  }, [
+    namespace,
+    namespaceLoading,
+    namespaceKnown,
+    configMaps,
+    error,
+    rootVerified,
+    stoppedKey,
+    runningKey,
+  ]);
 }
 
 export { isForbidden } from './access';

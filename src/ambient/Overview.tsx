@@ -11,6 +11,7 @@ import {
   DataPlaneGap,
   dataPlaneUnknownDetail,
   dataPlaneUnknownReasons,
+  istiodDeploymentSummary,
   istiodVersion,
   managedStatusNote,
 } from '../lib/controlPlaneParse';
@@ -61,6 +62,7 @@ export function MeshOverview() {
   }
 
   const version = istiodVersion(status.istiod);
+  const istiods = istiodDeploymentSummary(status.istiod);
   const managedOnly = status.istiod.length === 0 && status.managed.length > 0;
   const managedNote = managedStatusNote(status.managed);
 
@@ -103,7 +105,7 @@ export function MeshOverview() {
                 : 'Deployment listing failed'
               : managedOnly
               ? `Google-managed: ${status.managed.map(m => m.name).join(', ')}${managedNote}`
-              : `${status.istiod.length} istiod deployment${status.istiod.length === 1 ? '' : 's'}`
+              : istiods.text
           }
           tone={
             status.controlPlaneLoading
@@ -114,6 +116,8 @@ export function MeshOverview() {
               ? managedNote
                 ? 'warn'
                 : 'ok'
+              : istiods.stopped
+              ? 'warn'
               : status.istiod.length > 0
               ? 'ok'
               : 'bad'

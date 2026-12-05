@@ -1,7 +1,7 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { listState } from './access';
 import { trustDomainConditionPaths, trustDomainSupport } from './analyze';
-import { dataPlaneUnknownReasonText, istiodVersion } from './controlPlaneParse';
+import { dataPlaneUnknownReasonText, istiodVersions } from './controlPlaneParse';
 import { useMeshStatus } from './detect';
 import { useSidecarInjectors } from './injection';
 import { L7Subject, resolveL7Coverage } from './l7decision';
@@ -104,7 +104,10 @@ export function useL7Coverage(policy: L7Subject) {
   });
 }
 
-/** Which proxies every istiod in the cluster hands trust domains to, from its image tag. */
+/**
+ * Which proxies every running istiod hands trust domains to, from its image
+ * tag (`istiodVersions`). A revision scaled to zero serves no proxy.
+ */
 export function istiodTrustDomainSupport(istiod: Array<{ jsonData?: any }> | undefined) {
-  return trustDomainSupport((istiod ?? []).map(d => istiodVersion([d])));
+  return trustDomainSupport(istiodVersions(istiod ?? []));
 }

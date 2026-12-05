@@ -8,6 +8,7 @@ import {
   dataPlaneNamespaces,
   dataPlaneStatus,
   forbiddenDataPlaneNamespaces,
+  hasRunningIstiod,
   isIstiod,
   ManagedControlPlane,
   managedControlPlanes,
@@ -164,9 +165,15 @@ export interface MeshStatus {
  */
 export function useMeshStatus(): MeshStatus {
   const controlPlane = useControlPlaneNamespace();
+  // Keyed by value: the list is rebuilt whenever the lookup refreshes.
+  const istiodNamespacesKey = controlPlane.istiodNamespaces.join(',');
   const dataPlane = useMemo(
-    () => dataPlaneNamespaces(controlPlane.namespace),
-    [controlPlane.namespace]
+    () =>
+      dataPlaneNamespaces(
+        controlPlane.namespace,
+        istiodNamespacesKey ? istiodNamespacesKey.split(',') : []
+      ),
+    [controlPlane.namespace, istiodNamespacesKey]
   );
   const deploymentQuery = Deployment.useList({ namespace: controlPlane.namespace });
   const [deployments] = deploymentQuery;
@@ -210,7 +217,7 @@ export function useMeshStatus(): MeshStatus {
     const cni = (daemonSets ?? []).find(d => d.metadata.name.includes('istio-cni')) ?? null;
     const dataPlaneState = dataPlaneStatus({
       discovery: controlPlane.discovery,
-      istiodFound: istiod.length > 0,
+      runningIstiodFound: hasRunningIstiod(istiod),
       istiodList: istiodListState,
       // While Headlamp probes the apiVersion the list is null with isLoading
       // false, which read as "no ztunnel" and flashed "not ambient".

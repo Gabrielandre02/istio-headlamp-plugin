@@ -5,19 +5,29 @@ import {
   controlPlaneNamespace,
   controlPlaneNamespaceKnown,
   forbiddenDataPlaneNamespaces,
+  hasRunningIstiod,
   isIstiod,
   ISTIOD_SELECTOR,
+  istiodNamespaces,
+  runningMeshConfigNames,
+  stoppedMeshConfigNames,
 } from './controlPlaneParse';
 
 export * from './controlPlaneParse';
 
 /**
  * The namespace istiod runs in, found from its `app=istiod` label across the
- * cluster. Accounts that cannot list Deployments cluster-wide get
- * `istio-system`, as before.
+ * cluster; only a running istiod counts (`controlPlaneNamespace`). Accounts
+ * that cannot list Deployments cluster-wide get `istio-system`, as before.
  */
 export function useControlPlaneNamespace(): {
   namespace: string;
+  /** Every namespace an istiod was found in, scaled to zero or not, `namespace` among them unless it is the fallback. */
+  istiodNamespaces: string[];
+  /** Mesh config ConfigMaps in `namespace` that no running istiod reads; see `stoppedMeshConfigNames`. */
+  stoppedMeshConfigs: string[];
+  /** Mesh config ConfigMaps the running istiods in `namespace` read; see `runningMeshConfigNames`. */
+  runningMeshConfigs: string[];
   loading: boolean;
   /** The lookup failed somewhere (403, 5xx, dropped) and found no istiod. */
   unknown: boolean;
@@ -36,15 +46,20 @@ export function useControlPlaneNamespace(): {
   return useMemo(() => {
     const errors = query.errors ?? [];
     const istiodFound = (istiods ?? []).some(isIstiod);
+    const runningIstiodFound = hasRunningIstiod(istiods ?? []);
     const forbidden = errors.some(error => error?.status === 403);
+    const namespace = controlPlaneNamespace(istiods ?? []);
     return {
-      namespace: controlPlaneNamespace(istiods ?? []),
+      namespace,
+      istiodNamespaces: istiodNamespaces(istiods ?? []),
+      stoppedMeshConfigs: stoppedMeshConfigNames(istiods ?? [], namespace),
+      runningMeshConfigs: runningMeshConfigNames(istiods ?? [], namespace),
       // Headlamp lists start from placeholder data, so isLoading stays false
       // while a failing request is retried; the list state does not.
       loading: query.isLoading || lookup === 'loading',
       unknown: !istiodFound && isIncomplete(lookup),
       denied: forbidden,
-      known: controlPlaneNamespaceKnown(istiodFound, lookup),
+      known: controlPlaneNamespaceKnown(runningIstiodFound, lookup),
       discovery: lookup,
       forbiddenNamespaces: forbiddenDataPlaneNamespaces(errors),
     };
