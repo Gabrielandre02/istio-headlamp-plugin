@@ -27,12 +27,13 @@ export function GenericList({
   description,
   id,
 }: IstioListProps) {
-  const { crds, loading, error } = useIstioCrds();
+  const { crds, state } = useIstioCrds();
 
   // Say plainly that the CRD is absent rather than showing a permanently empty
-  // table. `error` means the CRD list itself could not be read (usually RBAC),
-  // in which case we cannot conclude anything and let the table report it.
-  if (!loading && !error && !isCrdInstalled(crds, resourceClass)) {
+  // table. Only a CRD list that answered in every selected cluster says so: a
+  // refused one (usually RBAC) or one still pending concludes nothing, and the
+  // table reports it.
+  if (state === 'complete' && !isCrdInstalled(crds, resourceClass)) {
     return <NotInstalled kind={resourceClass.kind} />;
   }
 

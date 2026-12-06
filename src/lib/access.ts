@@ -18,13 +18,21 @@ function statusOf(error: unknown): number | undefined {
   return (error as { status?: number } | null | undefined)?.status;
 }
 
+/** The cluster Headlamp tags a failed list request with, if any. */
+function clusterOf(error: unknown): string | undefined {
+  return (error as { cluster?: string } | null | undefined)?.cluster;
+}
+
 /**
  * - `loading`: no answer yet.
  * - `complete`: answered, so what is missing is absent. A 404 counts: the
  *   resource kind is not installed.
  * - `partial`: some scopes (clusters, namespaces) answered and others failed;
- *   what came back is real, but more may exist.
- * - `unreadable`: nothing came back and at least one scope failed.
+ *   what came back is real, but more may exist. An empty answer counts: a
+ *   scope that answered with nothing still says what it holds. Other
+ *   clusters may still be pending: see `clustersPending`.
+ * - `unreadable`: no scope answered, at least one failed, and none of the
+ *   clusters asked is still pending.
  */
 export type ListState = 'loading' | 'complete' | 'partial' | 'unreadable';
 
@@ -32,20 +40,68 @@ export type ListState = 'loading' | 'complete' | 'partial' | 'unreadable';
  * The state of a `useList()` result, from its `items`, its first `error` and
  * its per-cluster or per-namespace `errors`.
  *
+ * `clusters`, when given, are the clusters the list was asked of. `items`
+ * fills in as soon as any of them answers, so without them a list still
+ * waiting on another cluster reads as complete. A cluster has answered once
+ * it has an entry in `clusterResults` (it returned a list) or an error
+ * carries its name (Headlamp tags a failed list request with its cluster, so
+ * a 404 counts). A 404 with no cluster comes from Headlamp's apiVersion
+ * probe, after which no list request is sent, so nothing more will arrive.
+ *
  * Reads properties only. The result destructures like a tuple, but it is an
  * object with an iterator: `query[0]` and `query[1]` are undefined.
  */
-export function listState(query: unknown): ListState {
-  const q = query as
-    | { items?: unknown[] | null; error?: unknown; errors?: unknown[] | null }
-    | null
-    | undefined;
-  const errors = [q?.error, ...(q?.errors ?? [])].filter(Boolean);
+export function listState(query: unknown, clusters?: readonly string[]): ListState {
+  const q = query as ListQuery;
+  const errors = errorsOf(q);
   const failed = errors.some(error => statusOf(error) !== 404);
-  if (failed) return q?.items?.length ? 'partial' : 'unreadable';
+  if (failed) {
+    // A scope that answered with an empty list is in clusterResults too.
+    const someAnswered = !!q?.items?.length || Object.keys(q?.clusterResults ?? {}).length > 0;
+    if (someAnswered) return 'partial';
+    // Another cluster may still answer, so nothing is settled yet.
+    return clustersPending(q, clusters) ? 'loading' : 'unreadable';
+  }
   const answered = q?.items !== null && q?.items !== undefined;
   if (!answered && errors.length === 0) return 'loading';
-  return 'complete';
+  return clustersPending(q, clusters) ? 'loading' : 'complete';
+}
+
+/**
+ * True when one of `clusters` has not answered the list yet: it has no entry
+ * in `clusterResults` and no error carries its name. False when that cannot
+ * be told (no `clusterResults` or no clusters given) or when Headlamp's
+ * apiVersion probe failed (an error with no cluster), after which no list
+ * request is sent.
+ *
+ * With `partial`, this tells clusters still loading apart from those that
+ * failed.
+ */
+export function clustersPending(query: unknown, clusters?: readonly string[]): boolean {
+  const q = query as ListQuery;
+  const results = q?.clusterResults;
+  if (!results || !clusters?.length) return false;
+  const errors = errorsOf(q);
+  if (errors.some(error => !clusterOf(error))) return false;
+  const responded = new Set([
+    ...Object.keys(results),
+    ...errors.map(clusterOf).filter((c): c is string => !!c),
+  ]);
+  return clusters.some(cluster => !responded.has(cluster));
+}
+
+type ListQuery =
+  | {
+      items?: unknown[] | null;
+      error?: unknown;
+      errors?: unknown[] | null;
+      clusterResults?: Record<string, unknown> | null;
+    }
+  | null
+  | undefined;
+
+function errorsOf(q: ListQuery): unknown[] {
+  return [q?.error, ...(q?.errors ?? [])].filter(Boolean);
 }
 
 /** Failures worth saying "not readable" for, rather than still loading. */

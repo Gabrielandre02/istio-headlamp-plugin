@@ -1,7 +1,7 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { useMemo } from 'react';
-import { ListState, listState } from './access';
+import { clustersPending, ListState, listState } from './access';
 import {
   controlPlaneStatus,
   crdState,
@@ -53,10 +53,19 @@ export interface IstioCrdInfo {
  */
 export function useIstioCrds(): {
   crds: Map<string, IstioCrdInfo>;
-  loading: boolean;
-  error: unknown;
+  /**
+   * How far the CRD list can be trusted: a CRD missing from `crds` is absent
+   * only when `complete`, which also waits for every selected cluster.
+   */
+  state: ListState;
+  /** Some selected cluster has not answered yet; with `partial`, besides those that failed. */
+  pending: boolean;
 } {
-  const [items, error] = CRD.useList();
+  const query = CRD.useList();
+  const [items] = query;
+  const clusters = K8s.useSelectedClusters();
+  const state = listState(query, clusters);
+  const pending = clustersPending(query, clusters);
 
   const crds = useMemo(() => {
     const map = new Map<string, IstioCrdInfo>();
@@ -76,7 +85,7 @@ export function useIstioCrds(): {
     return map;
   }, [items]);
 
-  return { crds, loading: items === null && !error, error };
+  return { crds, state, pending };
 }
 
 /** True when the given resource class has a matching CRD installed. */

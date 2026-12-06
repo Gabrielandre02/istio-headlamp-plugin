@@ -1,12 +1,13 @@
 import { Icon } from '@iconify/react';
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { Link, SectionBox, SectionHeader } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
+import { getAllowedNamespaces } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { Alert, Box, Card, CardContent, Chip, Typography } from '@mui/material';
 import { Fragment, ReactNode, useMemo } from 'react';
 import { MeshBadge } from '../components/common/Badges';
 import { ChipList } from '../components/common/SpecSection';
 import { Mono, SpecTable } from '../components/detail/Table';
-import { isIncomplete, ListState } from '../lib/access';
+import { clustersPending, isIncomplete, ListState, listState } from '../lib/access';
 import {
   DataPlaneGap,
   dataPlaneUnknownDetail,
@@ -19,6 +20,18 @@ import { useIstioCrds, useMeshStatus } from '../lib/detect';
 import { useSidecarInjectors } from '../lib/injection';
 import { WAYPOINT_FOR } from '../lib/labels';
 import { namespaceMeshState, resolveWaypoint } from '../lib/mesh';
+import {
+  Coverage,
+  crdEmptyText,
+  crdNote,
+  dataPlaneMode,
+  dataPlaneModeUnconfirmed,
+  describeEnrolment,
+  enrolmentEmptyText,
+  enrolmentNote,
+  namespacesScoped,
+  showEnrolmentCounts,
+} from '../lib/overviewParse';
 
 /**
  * Mesh Overview: the page that answers "what kind of mesh is this, and is it healthy"
@@ -26,8 +39,20 @@ import { namespaceMeshState, resolveWaypoint } from '../lib/mesh';
  */
 export function MeshOverview() {
   const status = useMeshStatus();
-  const { crds } = useIstioCrds();
-  const [namespaces] = K8s.ResourceClasses.Namespace.useList();
+  const { crds, state: crdState, pending: crdPending } = useIstioCrds();
+  const crdCoverage: Coverage = { state: crdState, pending: crdPending };
+  const nsQuery = K8s.ResourceClasses.Namespace.useList();
+  const [namespaces] = nsQuery;
+  // A refused or pending list comes back empty; only an answered one says
+  // that no namespace is enrolled or that no Istio CRD is installed.
+  const clusters = K8s.useSelectedClusters();
+  // With allowed namespaces set, Headlamp lists only those, so a list that
+  // answered in full is still not every namespace.
+  const nsCoverage: Coverage = {
+    state: listState(nsQuery, clusters),
+    pending: clustersPending(nsQuery, clusters),
+    scoped: namespacesScoped(nsQuery, clusters, getAllowedNamespaces),
+  };
   const injectors = useSidecarInjectors();
 
   const enrolment = useMemo(() => {
@@ -131,20 +156,22 @@ export function MeshOverview() {
               ? 'Loading…'
               : status.ztunnelUnknown
               ? 'Cannot determine'
-              : status.ambientEnabled
-              ? enrolment.sidecar > 0
-                ? 'Ambient + sidecar'
-                : 'Ambient'
-              : 'Sidecar'
+              : dataPlaneMode(status.ambientEnabled, enrolment, nsCoverage)
           }
           detail={
             status.dataPlaneLoading
               ? 'Checking DaemonSets'
               : status.ztunnelUnknown
               ? dataPlaneUnknownDetail(status)
-              : describeEnrolment(enrolment)
+              : describeEnrolment(enrolment, nsCoverage)
           }
-          tone={status.dataPlaneLoading || status.ztunnelUnknown ? 'warn' : 'ok'}
+          tone={
+            status.dataPlaneLoading ||
+            status.ztunnelUnknown ||
+            dataPlaneModeUnconfirmed(status.ambientEnabled, enrolment, nsCoverage)
+              ? 'warn'
+              : 'ok'
+          }
         />
         <DaemonSetCard
           icon="mdi:tunnel-outline"
@@ -187,22 +214,25 @@ export function MeshOverview() {
       )}
 
       <SectionBox title="Namespace enrolment">
-        <Box sx={{ display: 'flex', gap: 1, mb: 2, flexWrap: 'wrap' }}>
-          <Chip
-            icon={<Icon icon="mdi:waves" width={16} />}
-            color="success"
-            label={`${enrolment.ambient} ambient`}
-          />
-          <Chip
-            icon={<Icon icon="mdi:car-side" width={16} />}
-            color="info"
-            label={`${enrolment.sidecar} sidecar`}
-          />
-          <Chip variant="outlined" label={`${enrolment.out} out of mesh`} />
-        </Box>
+        {showEnrolmentCounts(nsCoverage) && (
+          <Box sx={{ display: 'flex', gap: 1, mb: 2, flexWrap: 'wrap' }}>
+            <Chip
+              icon={<Icon icon="mdi:waves" width={16} />}
+              color="success"
+              label={`${enrolment.ambient} ambient`}
+            />
+            <Chip
+              icon={<Icon icon="mdi:car-side" width={16} />}
+              color="info"
+              label={`${enrolment.sidecar} sidecar`}
+            />
+            <Chip variant="outlined" label={`${enrolment.out} out of mesh`} />
+          </Box>
+        )}
+        <InventoryNote text={enrolmentNote(nsCoverage, enrolment.rows.length)} />
         <SpecTable
           items={enrolment.rows}
-          emptyText="No namespace is labelled for Istio."
+          emptyText={enrolmentEmptyText(nsCoverage)}
           columns={[
             {
               label: 'Namespace',
@@ -241,9 +271,10 @@ export function MeshOverview() {
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
           The sidebar lists every kind; a kind whose CRD is missing says so on its list page.
         </Typography>
+        <InventoryNote text={crdNote(crdCoverage, crds.size)} />
         <SpecTable
           items={[...crds.values()].sort((a, b) => a.key.localeCompare(b.key))}
-          emptyText="No Istio CRDs found."
+          emptyText={crdEmptyText(crdCoverage)}
           columns={[
             { label: 'Kind', render: c => <Mono>{c.kind}</Mono> },
             { label: 'Group', render: c => <Mono>{c.group}</Mono> },
@@ -352,16 +383,16 @@ export function WaypointSection({
 }
 
 /**
- * Says how the mesh is actually split, rather than restating that ztunnel
- * exists -- the ztunnel card beside this one already shows that, with counts.
+ * Says that a list is only partly read, so the counts and rows around it are
+ * not everything. Styled like the Waypoints section's note for the same case.
  */
-function describeEnrolment({ ambient, sidecar }: { ambient: number; sidecar: number }): string {
-  const parts = [
-    ambient > 0 ? `${ambient} ambient` : '',
-    sidecar > 0 ? `${sidecar} sidecar` : '',
-  ].filter(Boolean);
-  if (parts.length === 0) return 'no namespace is enrolled yet';
-  return `${parts.join(', ')} ${ambient + sidecar === 1 ? 'namespace' : 'namespaces'}`;
+function InventoryNote({ text }: { text?: string }) {
+  if (!text) return null;
+  return (
+    <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+      {text}
+    </Typography>
+  );
 }
 
 function StatCard({

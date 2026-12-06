@@ -195,7 +195,13 @@ Every page ends with a **Full spec** section, so nothing in the resource is ever
 ### Ambient mode
 
 - **Mesh Overview**: control-plane version, ztunnel and `istio-cni` DaemonSet health,
-  ambient vs sidecar namespace counts, installed Istio APIs.
+  ambient vs sidecar namespace counts, installed Istio APIs. While the Namespace or CRD
+  list is still loading in any selected cluster, or cannot be read, the page says so
+  instead of showing an empty inventory. When some clusters cannot be read, the counts are
+  marked as not totals, clusters still loading are named apart from them, and the mode
+  reads `Ambient (sidecars unconfirmed)` until every namespace is read. With allowed
+  namespaces set in a cluster's settings, Headlamp lists only those there, and the counts
+  say the settings limit them.
 - **Waypoints**: every `istio-waypoint` Gateway, what it is enrolled for (resolved by
   scanning `istio.io/use-waypoint` labels across namespaces and Services), attached L7
   policies, and a warning for waypoints nothing routes through.

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isForbidden, listState } from '../lib/access';
+import { clustersPending, isForbidden, listState } from '../lib/access';
 
 /**
  * A `useList()` result as Headlamp returns it: an object with `items`, `error`
@@ -65,6 +65,83 @@ describe('listState', () => {
 
   it('is partial when some scopes answered and others failed', () => {
     expect(listState(query([{}], null, [forbidden]))).toBe('partial');
+  });
+
+  describe('with the clusters it was asked of', () => {
+    // Headlamp keys clusterResults by the clusters that answered.
+    const answeredBy = (items: unknown[] | null, clusters: string[], errors: unknown[] = []) => ({
+      ...query(items, errors[0] ?? null, errors),
+      clusterResults: Object.fromEntries(clusters.map(c => [c, { items }])),
+    });
+
+    it('waits for every cluster before calling the list complete', () => {
+      expect(listState(answeredBy([{}], ['a']), ['a', 'b'])).toBe('loading');
+      expect(listState(answeredBy([], ['a']), ['a', 'b'])).toBe('loading');
+      expect(listState(answeredBy([{}], ['a', 'b']), ['a', 'b'])).toBe('complete');
+    });
+
+    it('is complete for one cluster that answered', () => {
+      expect(listState(answeredBy([], ['a']), ['a'])).toBe('complete');
+    });
+
+    it('still reports a failure first', () => {
+      expect(listState(answeredBy([{}], ['a'], [forbidden]), ['a', 'b'])).toBe('partial');
+    });
+
+    // a answered with nothing, b refused: what a holds is known.
+    it('is partial when the cluster that answered had nothing', () => {
+      expect(listState(answeredBy([], ['a'], [forbidden]), ['a', 'b'])).toBe('partial');
+      expect(listState(answeredBy([], [], [forbidden]), ['a', 'b'])).toBe('unreadable');
+    });
+
+    // A cluster without the CRD answers 404 and never shows up in
+    // clusterResults; Headlamp names it on the error instead.
+    it('counts a cluster that answered 404 by the cluster on its error', () => {
+      const missingInB = { ...notFound, cluster: 'b' };
+      expect(listState(answeredBy([{}], ['a'], [missingInB]), ['a', 'b'])).toBe('complete');
+      expect(listState(answeredBy([], [], [missingInB]), ['a', 'b'])).toBe('loading');
+      expect(
+        listState(answeredBy([], [], [{ ...notFound, cluster: 'a' }, missingInB]), ['a', 'b'])
+      ).toBe('complete');
+    });
+
+    // No list request is sent after the apiVersion probe fails, so there is
+    // nothing left to wait for.
+    it('does not wait after a 404 from the apiVersion probe', () => {
+      expect(listState(answeredBy([], [], [notFound]), ['a', 'b'])).toBe('complete');
+    });
+
+    it('ignores the clusters when the result has no clusterResults', () => {
+      expect(listState(query([{}], null), ['a', 'b'])).toBe('complete');
+    });
+
+    // b refused, c not answered yet: c may still answer.
+    it('does not call a list unreadable while another cluster is pending', () => {
+      const refusedInB = { ...forbidden, cluster: 'b' };
+      expect(listState(answeredBy([], [], [refusedInB]), ['b', 'c'])).toBe('loading');
+      expect(listState(answeredBy([], [], [refusedInB]), ['b'])).toBe('unreadable');
+    });
+  });
+
+  describe('clustersPending', () => {
+    const answeredBy = (clusters: string[], errors: unknown[] = []) => ({
+      ...query([], errors[0] ?? null, errors),
+      clusterResults: Object.fromEntries(clusters.map(c => [c, { items: [] }])),
+    });
+    const refusedInB = { ...forbidden, cluster: 'b' };
+
+    // a answered, b refused, c pending: partial, and c is still loading.
+    it('tells a cluster still loading apart from one that failed', () => {
+      expect(clustersPending(answeredBy(['a'], [refusedInB]), ['a', 'b', 'c'])).toBe(true);
+      expect(clustersPending(answeredBy(['a'], [refusedInB]), ['a', 'b'])).toBe(false);
+      expect(listState(answeredBy(['a'], [refusedInB]), ['a', 'b', 'c'])).toBe('partial');
+    });
+
+    it('cannot tell without clusterResults, clusters, or after the probe failed', () => {
+      expect(clustersPending(query([{}], null), ['a', 'b'])).toBe(false);
+      expect(clustersPending(answeredBy(['a']), [])).toBe(false);
+      expect(clustersPending(answeredBy([], [forbidden]), ['a', 'b'])).toBe(false);
+    });
   });
 
   it('tolerates a missing query', () => {
