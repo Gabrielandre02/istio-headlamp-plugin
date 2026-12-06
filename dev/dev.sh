@@ -92,8 +92,12 @@ case "${1:-}" in
     fi
     kubectl --context "kind-${CLUSTER}" apply \
       -f dev/sample-istio-config.yaml -f dev/sample-istio-config-extra.yaml >/dev/null
+    # The Traffic Map tests need Prometheus and traffic, which clusters built before
+    # they joined kind-istio-ambient.sh lack. Applied now, waited for after the build.
+    ./dev/traffic-addons.sh apply
     trap '"${COMPOSE[@]}" down >/dev/null 2>&1 || true' EXIT
     serve
+    ./dev/traffic-addons.sh wait
     cd e2e
     [ -d node_modules ] || npm ci
     npx playwright install chromium >/dev/null

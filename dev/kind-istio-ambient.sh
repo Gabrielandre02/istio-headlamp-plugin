@@ -31,8 +31,7 @@ echo "==> sample workloads and Istio config"
 kubectl apply -f "$(dirname "$0")/sample-istio-config.yaml"
 
 echo "==> Prometheus and sample traffic (Traffic Map)"
-kubectl apply -f "https://raw.githubusercontent.com/istio/istio/release-${ISTIO_VERSION%.*}/samples/addons/prometheus.yaml"
-kubectl apply -f "$(dirname "$0")/sample-traffic.yaml"
+KUBE_CONTEXT="kind-${CLUSTER}" ISTIO_VERSION="${ISTIO_VERSION}" "$(dirname "$0")/traffic-addons.sh" apply
 
 echo
 echo "Done. Context: kind-${CLUSTER}"

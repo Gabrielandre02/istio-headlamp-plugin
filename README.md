@@ -319,6 +319,8 @@ list them. `dev/kind-istio-ambient.sh` builds one: kind + Gateway API + Istio am
 `dev/sample-istio-config.yaml`, which exercises every view, including two deliberately
 broken resources (a `STATIC` ServiceEntry with no endpoints, an L7 `AuthorizationPolicy`
 targeting a Service that opted out of its waypoint) so the warnings have something to catch.
+`dev/traffic-addons.sh` adds what the Traffic Map reads: Istio's Prometheus addon, from the
+release of the istiod that runs, and `dev/sample-traffic.yaml`.
 
 ```sh
 ./dev/kind-istio-ambient.sh
@@ -342,8 +344,9 @@ python3 scripts/capture-fixtures.py --context kind-istio-dev   # refresh fixture
 pages against the sample mesh: the Istio pages, the L7 enforcement warning, the sections
 added to Headlamp's own Service and Namespace pages, and the Traffic Map finding Istio's
 Prometheus, or saying that an address set does not answer. `dev/dev.sh e2e` starts Headlamp in Docker
-on the local dev cluster and runs them; the **E2E** workflow does the same on every pull
-request that is ready for review. It does not run again on `main`, since a pull request can
+on the local dev cluster and runs them, first adding Prometheus and the sample traffic to a
+cluster built before they were part of the setup and waiting until Prometheus has Istio
+metrics; the **E2E** workflow does the same on every pull request that is ready for review. It does not run again on `main`, since a pull request can
 only merge once this check has passed on a branch that is up to date with `main`.
 
 ```sh

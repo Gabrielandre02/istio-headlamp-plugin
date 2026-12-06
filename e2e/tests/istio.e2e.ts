@@ -423,9 +423,9 @@ const withSettings = (page: Page, settings: object) =>
     settings
   );
 
-// dev/kind-istio-ambient.sh installs Istio's Prometheus addon. Istio metrics show up
-// only once it has scraped some traffic, so the page is reloaded until they do: a
-// lookup that failed is not kept.
+// dev/traffic-addons.sh installs Istio's Prometheus addon, and dev.sh e2e waits for
+// Istio metrics in it before the tests start. The page is still reloaded until they
+// show: a lookup that failed is not kept.
 test("the Traffic Map finds Istio's Prometheus without a setting", async ({ page }) => {
   test.setTimeout(150_000);
   await go(page, '/istio/traffic-map');
