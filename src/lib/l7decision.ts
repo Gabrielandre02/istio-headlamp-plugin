@@ -60,6 +60,23 @@ export type L7Coverage =
       ambientUnconfirmed?: boolean;
       /** The injector webhooks could not be read to confirm the sidecars. */
       injectorUnverified?: boolean;
+      /**
+       * The injector that selects the namespace calls an istiod scaled to
+       * zero: new pods are rejected or start without a sidecar, and the
+       * sidecars connected to it get no configuration updates, this policy
+       * included.
+       */
+      injectorStopped?: boolean;
+      /**
+       * With `injectorStopped`, which new pods that holds for, as a clause:
+       * the injector's object selector may leave others to one that runs.
+       */
+      injectorEffect?: string;
+      /**
+       * Whether an istiod runs behind the injector that selects the
+       * namespace could not be read, so it may be one that stopped.
+       */
+      injectorUnchecked?: boolean;
       /** The policy's action, which decides what happens to those ambient pods. */
       action?: string;
       /**
@@ -348,6 +365,10 @@ function selectorCoverage(
         ...(ambientPossible ? { ambientPods: true } : {}),
         ...(ambientPossible && inputs.ambientUnknown ? { ambientUnconfirmed: true } : {}),
         ...(dataPlane.injectorUnverified ? { injectorUnverified: true } : {}),
+        ...(dataPlane.injectorStopped
+          ? { injectorStopped: true, injectorEffect: dataPlane.injectorEffect }
+          : {}),
+        ...(dataPlane.injectorUnchecked ? { injectorUnchecked: true } : {}),
       };
     }
     case 'ambient':
@@ -611,7 +632,9 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
 
   // Saying "enforced" or "denied" on half-loaded data is the one answer that
   // is never recoverable by looking again, so refuse to answer instead.
-  if (loading) {
+  // Whether an istiod runs behind an injector can turn a sidecar verdict
+  // into a warning, so that check waits too.
+  if (loading || inputs.injectors?.injectors.some(injector => injector.serving === 'pending')) {
     return { state: 'unknown', requirements, reason: 'still reading the mesh state' };
   }
 

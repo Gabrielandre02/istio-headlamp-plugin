@@ -239,13 +239,22 @@ function L7Check({ policy }: { policy: AuthorizationPolicy }) {
     if (
       coverage.requirements.length === 0 &&
       !coverage.ambientPods &&
-      !coverage.injectorUnverified
+      !coverage.injectorUnverified &&
+      !coverage.injectorStopped &&
+      !coverage.injectorUnchecked
     ) {
       return null;
     }
     return (
       <ConfigWarning
-        severity={coverage.ambientPods || coverage.injectorUnverified ? 'warning' : 'info'}
+        severity={
+          coverage.ambientPods ||
+          coverage.injectorUnverified ||
+          coverage.injectorStopped ||
+          coverage.injectorUnchecked
+            ? 'warning'
+            : 'info'
+        }
         title={
           coverage.requirements.length ? 'This policy uses L7 attributes' : 'Sidecar enforcement'
         }

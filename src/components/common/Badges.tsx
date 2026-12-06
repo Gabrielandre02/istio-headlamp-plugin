@@ -26,7 +26,8 @@ export function MeshBadge({ state }: { state: MeshState }) {
     <Tooltip title={state.reason}>
       <Chip
         size="small"
-        color={style.color}
+        // Still sidecar, but new pods are rejected: the reason says why.
+        color={state.injectorStopped ? 'warning' : style.color}
         variant={state.mode === 'out-of-mesh' || state.mode === 'infra' ? 'outlined' : 'filled'}
         icon={<Icon icon={style.icon} width={16} />}
         label={state.share ? `${style.label} ${state.share}` : style.label}

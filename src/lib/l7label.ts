@@ -24,6 +24,15 @@ export function enforcementLabel(coverage: L7Coverage): EnforcementLabel {
       if (coverage.injectorUnverified) {
         return { label: `${layer} — sidecars, not verified`, color: 'default' };
       }
+      // No running istiod sends the sidecars this policy, and new pods get
+      // none; existing sidecars may hold it from before, which is not known.
+      if (coverage.injectorStopped) {
+        return { label: `${layer} — sidecars, injector stopped`, color: 'warning' };
+      }
+      // The injector may be one that stopped: as unconfirmed as the above.
+      if (coverage.injectorUnchecked) {
+        return { label: `${layer} — sidecars, injector unconfirmed`, color: 'default' };
+      }
       // With the ambient label as well, pods without a sidecar use ztunnel.
       // Only labels were read, so whether such a pod exists is not known.
       if (coverage.ambientPods) {
@@ -83,9 +92,18 @@ export function sidecarSummary(coverage: Extract<L7Coverage, { state: 'sidecar' 
   if (coverage.scope === 'mesh') {
     return 'Enforced by the sidecar proxies of the matching workloads across the mesh: the policy is in the mesh root namespace, so it applies in every namespace, whatever the root namespace itself is labelled.';
   }
-  return coverage.injectorUnverified
-    ? 'Sidecar enforcement could not be verified: this namespace is labelled for sidecar injection, but the sidecar injector webhooks could not be read to confirm its pods get one.'
-    : 'Enforced by the sidecar proxies of the selected workloads, which this namespace injects.';
+  if (coverage.injectorUnverified) {
+    return 'Sidecar enforcement could not be verified: this namespace is labelled for sidecar injection, but the sidecar injector webhooks could not be read to confirm its pods get one.';
+  }
+  if (coverage.injectorStopped) {
+    return `Sidecar enforcement is not confirmed: a sidecar injector that selects this namespace calls an istiod scaled to zero, so ${
+      coverage.injectorEffect ?? 'new pods here are rejected or start without a sidecar'
+    }, and the sidecars connected to that istiod get no configuration updates. Whether they received this policy before it stopped cannot be told from here.`;
+  }
+  if (coverage.injectorUnchecked) {
+    return 'Sidecar enforcement is not confirmed: a sidecar injector selects this namespace, but whether an istiod runs behind it could not be checked. If none does, new pods here may be rejected or start without a sidecar, and the sidecars connected to that istiod get no configuration updates.';
+  }
+  return 'Enforced by the sidecar proxies of the selected workloads, which this namespace injects.';
 }
 
 /**

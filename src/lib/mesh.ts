@@ -1,5 +1,15 @@
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
-import { injectionCheck, InjectorState } from './injectionParse';
+import {
+  injectionCheck,
+  InjectorState,
+  injectorsUnconfirmed,
+  PodInjection,
+  podInjection,
+  RejectedPods,
+  rejectedPods,
+  rejectsPods,
+  selectingInjectors,
+} from './injectionParse';
 import {
   AMBIENT_REDIRECTION,
   APP_NAME,
@@ -37,6 +47,25 @@ export interface MeshState {
    * selects the namespace: the revision its label names is not installed.
    */
   injectorMissing?: boolean;
+  /**
+   * The labels ask for injection and an injector selects the namespace, but
+   * every istiod behind it is scaled to zero. Lists those istiods,
+   * `namespace/name`; `injectorEffect` says what happens to new pods.
+   */
+  injectorStopped?: string[];
+  /**
+   * With `injectorStopped`, what happens to new pods, as a clause: which ones
+   * are rejected, or that they start without a sidecar.
+   */
+  injectorEffect?: string;
+  /** With `injectorStopped`, how many injectors that select the namespace call those istiods. */
+  injectorStoppedWebhooks?: number;
+  /**
+   * An injector selects the namespace, but whether an istiod runs behind it
+   * could not be read for its cluster and namespace, so it may be one that
+   * rejects new pods or leaves them without a sidecar.
+   */
+  injectorUnchecked?: boolean;
   /**
    * The namespace also carries `dataplane-mode=ambient`, ignored for new pods
    * because they get a sidecar. Pods without one are still in ambient.
@@ -131,6 +160,35 @@ export function namespaceMeshState(
         revision: rev,
         injectorMissing: true,
       };
+    case 'stopped':
+    case 'skipped': {
+      // Existing pods keep their sidecars, so the namespace is still sidecar.
+      const selecting = selectingInjectors(labels, ns.cluster, injectors);
+      const rejecting = selecting.filter(rejectsPods);
+      const calling = rejecting.length ? rejecting : selecting;
+      const stopped = [
+        ...new Set(calling.flatMap(injector => injector.stoppedIstiods ?? [])),
+      ].sort();
+      const one = calling.length === 1;
+      const effect = rejecting.length
+        ? rejectedPodsClause(rejectedPods(rejecting), one)
+        : `new pods start without a sidecar, as ${
+            one ? 'its webhook ignores' : 'their webhooks ignore'
+          } the failure (failurePolicy: Ignore)`;
+      return {
+        mode: 'sidecar',
+        reason: `${reason}, but ${
+          one ? 'a sidecar injector that selects it calls' : 'sidecar injectors that select it call'
+        } ${stopped.join(', ')}, which ${
+          stopped.length === 1 ? 'is' : 'are'
+        } scaled to zero, so ${effect}`,
+        revision: rev,
+        injectorStopped: stopped,
+        injectorEffect: effect,
+        injectorStoppedWebhooks: calling.length,
+        ...(dataplane === 'ambient' ? { ambientIgnored: true } : {}),
+      };
+    }
     case 'unverified':
       return {
         mode: 'sidecar',
@@ -139,13 +197,65 @@ export function namespaceMeshState(
         injectorUnverified: true,
         ...(dataplane === 'ambient' ? { ambientIgnored: true } : {}),
       };
-    default:
+    default: {
+      // Whether an istiod runs behind a selecting injector could not be read
+      // for its cluster and namespace, so it may be one that rejects pods,
+      // or the only one there is.
+      const unchecked = injectorsUnconfirmed(selectingInjectors(labels, ns.cluster, injectors));
       return {
         mode: 'sidecar',
-        reason,
+        reason: unchecked
+          ? `${reason} (whether a sidecar injector's istiod runs could not be checked)`
+          : reason,
         revision: rev,
+        ...(unchecked ? { injectorUnchecked: true } : {}),
         ...(dataplane === 'ambient' ? { ambientIgnored: true } : {}),
       };
+    }
+  }
+}
+
+/**
+ * The clause for the Pods stopped injectors reject: the chart's skip Pods
+ * labelled `sidecar.istio.io/inject=false`, and others name the Pods by
+ * their `objectSelector`. A Pod any of them is called for is rejected.
+ */
+function rejectedPodsClause(pods: RejectedPods, one: boolean): string {
+  if (pods === 'all') return 'new pods are rejected';
+  const { optOut, selectors } = pods;
+  const listed = selectors.join('; ');
+  if (optOut && selectors.length === 0) {
+    return `new pods are rejected unless labelled ${SIDECAR_INJECT_ANNOTATION}=false`;
+  }
+  if (optOut) {
+    return `new pods are rejected unless labelled ${SIDECAR_INJECT_ANNOTATION}=false and ${
+      selectors.length === 1 ? 'not matching' : 'matching none of'
+    } ${listed}`;
+  }
+  const whose = one ? 'its object selector' : 'their object selectors';
+  return selectors.length === 1
+    ? `new pods matching ${whose} (${listed}) are rejected`
+    : `new pods matching any of ${whose} (${listed}) are rejected`;
+}
+
+/**
+ * What a restart does to a pod without a sidecar, as a clause, where the
+ * injectors' `objectSelector` or a stopped istiod decides it: the
+ * webhooks read the pod's own labels, so this can differ from the
+ * namespace's verdict. Undefined when a restart would inject a sidecar.
+ */
+function restartClause(outcome: PodInjection | undefined): string | undefined {
+  switch (outcome) {
+    case 'rejected':
+      return "a restarted pod would be rejected while a sidecar injector's istiod is scaled to zero";
+    case 'uninjected':
+      return 'a restarted pod would start without a sidecar: each sidecar injector called for it ignores the failure of an istiod scaled to zero';
+    case 'not-called':
+      return "a restart would not add a sidecar: no sidecar injector's object selector matches this pod's labels";
+    case 'unchecked':
+      return "a restart may not add a sidecar, or may be rejected: whether a sidecar injector's istiod runs could not be checked";
+    default:
+      return undefined;
   }
 }
 
@@ -225,12 +335,20 @@ export function podMeshState(
   // without is eligible for ambient, even though new pods in the namespace get
   // a sidecar. The labels say the same with no ztunnel installed, so the pod
   // counts as ambient only once Istio has marked it enrolled.
+  const outcome = podInjection(labelsOf(namespace), labels, namespace?.cluster, injectors);
+  const restartReason = restartClause(outcome);
+  // The API server reads only labels; the annotation is read by istiod,
+  // which is not reached when its webhook fails.
+  const optedOut = injectionOptedOut(labels, annotations);
+  const optOut = `${SIDECAR_INJECT_ANNOTATION}=false`;
   if (nsState.ambientIgnored) {
-    const restart = injectionOptedOut(labels, annotations)
-      ? `it opts out of injection (${SIDECAR_INJECT_ANNOTATION}=false)`
+    const restart = optedOut
+      ? outcome === 'rejected'
+        ? `it opts out of injection (${optOut}), but ${restartReason}`
+        : `it opts out of injection (${optOut})`
       : nsState.injectorUnverified
       ? 'a restart injects a sidecar, which takes precedence, only if a sidecar injector selects the namespace (not verified)'
-      : 'a restart would inject a sidecar, which takes precedence';
+      : restartReason ?? 'a restart would inject a sidecar, which takes precedence';
     const start = `namespace labelled ${DATAPLANE_MODE}=ambient and this pod has no sidecar`;
     return annotations[AMBIENT_REDIRECTION] === 'enabled'
       ? {
@@ -243,10 +361,13 @@ export function podMeshState(
         };
   }
   if (nsState.mode === 'sidecar') {
-    if (injectionOptedOut(labels, annotations)) {
+    if (optedOut) {
       return {
         mode: 'out-of-mesh',
-        reason: `injection disabled on the pod (${SIDECAR_INJECT_ANNOTATION}=false)`,
+        reason:
+          outcome === 'rejected'
+            ? `injection disabled on the pod (${optOut}), but ${restartReason}`
+            : `injection disabled on the pod (${optOut})`,
       };
     }
     // Namespace says inject, but this pod has no proxy -- it predates the
@@ -255,6 +376,8 @@ export function podMeshState(
       mode: 'out-of-mesh',
       reason: nsState.injectorUnverified
         ? 'namespace labels ask for injection but this pod has no sidecar (restart required? sidecar injector not verified)'
+        : restartReason
+        ? `namespace enables injection but this pod has no sidecar, and ${restartReason}`
         : 'namespace enables injection but this pod has no sidecar (restart required?)',
     };
   }

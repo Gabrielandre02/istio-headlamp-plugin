@@ -1,8 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import { l7Requirements } from '../lib/analyze';
+import { injectorsWithBackends, namespaceInjectors } from '../lib/injectionParse';
 import { L7Coverage, L7Inputs, resolveL7Coverage } from '../lib/l7decision';
 import { ambientPodsNote, enforcementLabel, sidecarSummary } from '../lib/l7label';
-import { unreadable, withDefaultTag } from './injectorFixtures';
+import {
+  answered,
+  istiodDeployment,
+  istiodService,
+  revisionWebhooks,
+  unreadable,
+  withBackends,
+  withDefaultTag,
+  withStoppedRevision,
+} from './injectorFixtures';
 
 const L7 = ['rules[0].to[0].operation.paths'];
 
@@ -140,9 +150,113 @@ describe('from the cluster state to the chip', () => {
       'L7 — sidecars, not verified'
     );
   });
+
+  // No pod here has a sidecar to enforce it, and the ones that do get no
+  // configuration from an istiod scaled to zero.
+  it('does not call sidecars enforcing when the injector’s istiod is scaled to zero', () => {
+    const stopped: L7Inputs = {
+      ...inputs(withStoppedRevision),
+      namespaces: [{ metadata: { name: 'legacy', labels: { 'istio.io/rev': '1-29' } } }],
+    };
+    const coverage = resolveL7Coverage(policy, stopped);
+    expect(coverage).toMatchObject({ state: 'sidecar', injectorStopped: true });
+    expect(enforcementLabel(coverage)).toEqual({
+      label: 'L7 — sidecars, injector stopped',
+      color: 'warning',
+    });
+  });
+
+  // The namespace's reason already says the check failed; the chip agrees.
+  it('does not call sidecars enforcing when whether the injector’s istiod runs is unreadable', () => {
+    const refused: L7Inputs = {
+      ...inputs({
+        loading: false,
+        injectors: injectorsWithBackends(
+          namespaceInjectors([{ jsonData: revisionWebhooks('1-29') }]),
+          answered([istiodService('1-29')]),
+          answered([istiodDeployment('1-29', 0)]),
+          answered([], [{ namespace: 'istio-system' }])
+        ),
+      }),
+      namespaces: [{ metadata: { name: 'legacy', labels: { 'istio.io/rev': '1-29' } } }],
+    };
+    const coverage = resolveL7Coverage(policy, refused);
+    expect(coverage).toMatchObject({ state: 'sidecar', injectorUnchecked: true });
+    expect(enforcementLabel(coverage)).toEqual({
+      label: 'L7 — sidecars, injector unconfirmed',
+      color: 'default',
+    });
+  });
+
+  // The check could still turn the verdict into a warning: no firm answer yet.
+  it('waits while whether the injector’s istiod runs is still being checked', () => {
+    const pending: L7Inputs = {
+      ...inputs({
+        loading: false,
+        injectors: withBackends(
+          namespaceInjectors([{ jsonData: revisionWebhooks('1-29') }]),
+          null,
+          null
+        ),
+      }),
+      namespaces: [{ metadata: { name: 'legacy', labels: { 'istio.io/rev': '1-29' } } }],
+    };
+    expect(resolveL7Coverage(policy, pending)).toMatchObject({
+      state: 'unknown',
+      reason: 'still reading the mesh state',
+    });
+  });
+
+  // A running injector takes the Pods the stopped one's objectSelector leaves.
+  it('says which new pods the stopped injector rejects', () => {
+    const split: L7Inputs = {
+      ...inputs({
+        loading: false,
+        injectors: withBackends(
+          namespaceInjectors([
+            {
+              jsonData: revisionWebhooks('1-29', {
+                objectSelector: { matchLabels: { team: 'payments' } },
+              }),
+            },
+            {
+              jsonData: revisionWebhooks('1-30', {
+                selects: '1-29',
+                objectSelector: { matchLabels: { team: 'web' } },
+              }),
+            },
+          ]),
+          [istiodService('1-29'), istiodService('1-30')],
+          [istiodDeployment('1-29', 0), istiodDeployment('1-30', 1)]
+        ),
+      }),
+      namespaces: [{ metadata: { name: 'legacy', labels: { 'istio.io/rev': '1-29' } } }],
+    };
+    const coverage = resolveL7Coverage(policy, split);
+    expect(coverage).toMatchObject({
+      state: 'sidecar',
+      injectorStopped: true,
+      injectorEffect: 'new pods matching its object selector (team=payments) are rejected',
+    });
+    expect(sidecarSummary(coverage as Extract<L7Coverage, { state: 'sidecar' }>)).toContain(
+      'so new pods matching its object selector (team=payments) are rejected, and the sidecars connected to that istiod'
+    );
+  });
 });
 
 describe('sidecarSummary', () => {
+  it('opens with the doubt when the injector’s istiod is scaled to zero', () => {
+    expect(sidecarSummary({ state: 'sidecar', requirements: L7, injectorStopped: true })).toMatch(
+      /^Sidecar enforcement is not confirmed: a sidecar injector .* scaled to zero/
+    );
+  });
+
+  it('opens with the doubt when whether the injector’s istiod runs is unreadable', () => {
+    expect(sidecarSummary({ state: 'sidecar', requirements: L7, injectorUnchecked: true })).toMatch(
+      /^Sidecar enforcement is not confirmed: a sidecar injector selects/
+    );
+  });
+
   // It used to assert enforcement first and add the caveat after it.
   it('opens with the doubt when the injectors could not be read', () => {
     expect(

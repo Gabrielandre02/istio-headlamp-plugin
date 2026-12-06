@@ -10,7 +10,13 @@ import { useMeshStatus } from '../lib/detect';
 import { hostMatchesService } from '../lib/host';
 import { useSidecarInjectors } from '../lib/injection';
 import { REVISION, SIDECAR_INJECTION, USE_WAYPOINT } from '../lib/labels';
-import { namespaceMeshState, podMeshState, proxyContainer, resolveWaypoint } from '../lib/mesh';
+import {
+  namespaceMeshState,
+  namespaceOf,
+  podMeshState,
+  proxyContainer,
+  resolveWaypoint,
+} from '../lib/mesh';
 import { useMeshConfig } from '../lib/meshConfig';
 import { EffectiveMtls, effectiveMtls, namespaceWidePolicies } from '../lib/peerAuthScope';
 import { policiesForService, WaypointUse, waypointUse } from '../lib/servicePolicies';
@@ -324,9 +330,9 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
 }
 
 export function PodIstioSection({ resource }: { resource: KubeObject }) {
-  const namespace = resource.metadata.namespace ?? '';
   const [namespaces] = K8s.ResourceClasses.Namespace.useList();
-  const ns = (namespaces ?? []).find(n => n.metadata.name === namespace) ?? null;
+  // The Pod's own cluster: several clusters can have a namespace of that name.
+  const ns = namespaceOf(resource, namespaces);
   const injectors = useSidecarInjectors();
 
   const state = podMeshState(resource, ns as any, injectors);
@@ -453,6 +459,8 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
   const injectors = useSidecarInjectors();
 
   const state = namespaceMeshState(resource, injectors);
+  // One stopped istiod or several, for the warning's wording.
+  const one = state.injectorStopped?.length === 1;
   const waypoint = resolveWaypoint(resource, resource);
 
   const mtls = effectiveMtls(
@@ -483,6 +491,18 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
 
   return (
     <SectionBox title="Istio">
+      {state.injectorStopped && (
+        // The label is right; the control plane it names is not running.
+        <Alert severity="warning" sx={{ mb: 2 }}>
+          {state.injectorStoppedWebhooks === 1
+            ? 'A sidecar injector that selects this namespace calls'
+            : 'Sidecar injectors that select this namespace call'}{' '}
+          <Mono>{state.injectorStopped.join(', ')}</Mono>, which {one ? 'is' : 'are'} scaled to
+          zero, so {state.injectorEffect}. Sidecars connected to{' '}
+          {one ? 'that istiod' : 'those istiods'} get no configuration updates. Scale{' '}
+          {one ? 'it' : 'them'} up, or relabel the namespace for a revision that runs.
+        </Alert>
+      )}
       {state.mode === 'out-of-mesh' &&
         (state.injectorMissing ? (
           // Already labelled; another label would not help. What the label
