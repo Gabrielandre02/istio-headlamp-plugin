@@ -151,6 +151,36 @@ export type BackendList = {
   answeredClusters?: string[];
 } | null;
 
+/**
+ * A backend `useList()` result as `injectorsWithBackends` reads it: `null`
+ * while the list is still loading, then what came back and where it failed. A
+ * namespace the cluster settings leave out (`hidden`) counts as failed, so its
+ * injector reads `unreadable` rather than as having no Service. A cluster
+ * Headlamp sent no list to (`unsent`) has answered with nothing.
+ */
+export function backendListOf(
+  query: {
+    items: unknown[] | null;
+    error?: unknown;
+    errors?: unknown[] | null;
+    clusterResults?: Record<string, unknown> | null;
+  },
+  list: { state: string; notRequested: string[] },
+  hidden: Array<{ cluster?: string; namespace: string }>
+): BackendList {
+  if (list.state === 'loading') return null;
+  // Headlamp keeps a result per cluster once it answers; the items of one
+  // cluster arrive while another is still on its way.
+  const answered = query.clusterResults
+    ? [...new Set([...Object.keys(query.clusterResults), ...list.notRequested])].sort()
+    : undefined;
+  return {
+    items: (query.items ?? []) as BackendObject[],
+    failures: [...backendFailures([query.error, ...(query.errors ?? [])]), ...hidden],
+    ...(answered ? { answeredClusters: answered } : {}),
+  };
+}
+
 /** The label EndpointSlices carry for the Service they belong to. */
 const SERVICE_NAME_LABEL = 'kubernetes.io/service-name';
 

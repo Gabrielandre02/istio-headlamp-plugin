@@ -3,13 +3,9 @@ import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { Typography } from '@mui/material';
 import { MeshBadge } from '../components/common/Badges';
 import { useSidecarInjectors } from '../lib/injection';
-import {
-  namespaceMeshState,
-  namespaceOf,
-  podMeshState,
-  workloadMeshState,
-  workloadPods,
-} from '../lib/mesh';
+import { namespaceOf, podMeshState, workloadMeshState, workloadPods } from '../lib/mesh';
+import { readFor, requestOf } from '../lib/readScope';
+import { useCoveredList, useReadScope } from '../lib/useReadScope';
 
 /**
  * Adds a "Mesh" column to Headlamp's own Pod and workload lists.
@@ -22,19 +18,21 @@ import {
 
 function PodMeshCell({ pod }: { pod: KubeObject }) {
   // react-query dedupes this across every cell in the table.
-  const [namespaces] = K8s.ResourceClasses.Namespace.useList();
+  const [namespaces] = useCoveredList(K8s.ResourceClasses.Namespace).query;
   const ns = namespaceOf(pod, namespaces);
   const injectors = useSidecarInjectors();
   return <MeshBadge state={podMeshState(pod, ns as any, injectors)} />;
 }
 
 function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
-  const [namespaces] = K8s.ResourceClasses.Namespace.useList();
+  const [namespaces] = useCoveredList(K8s.ResourceClasses.Namespace).query;
   const ns = namespaceOf(workload, namespaces);
 
   // Headlamp's workload page lists every pod for its charts, so this reads
   // the same cached list instead of asking again for each row.
-  const [pods, podsError] = K8s.ResourceClasses.Pod.useList();
+  const { query: podQuery } = useCoveredList(K8s.ResourceClasses.Pod);
+  const [pods] = podQuery;
+  const { clusters, limitFor } = useReadScope();
   const injectors = useSidecarInjectors();
 
   const dash = (
@@ -48,12 +46,23 @@ function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
   const state = pods && workloadMeshState(workloadPods(workload, pods), ns as any, injectors);
   if (state) return <MeshBadge state={state} />;
   // A failed list can still hold the pods of the namespaces that answered, so
-  // finding none here does not mean the workload has none.
-  if (podsError) {
+  // finding none here does not mean the workload has none. Only this
+  // workload's own cluster and namespace decide, listed one at a time.
+  const read = readFor(
+    podQuery,
+    requestOf(K8s.ResourceClasses.Pod, []),
+    { cluster: workload.cluster, namespace: workload.metadata.namespace ?? '' },
+    clusters,
+    limitFor
+  );
+  if (read === 'unreadable' || read === 'partial') {
     return <MeshBadge state={{ mode: 'unknown', reason: 'pods not readable' }} />;
   }
-  // "—" means no pods; until the list arrives we do not know that yet.
-  if (!pods) return <MeshBadge state={{ mode: 'unknown', reason: 'pods still loading' }} />;
+  // "—" means no pods; until the list arrives we do not know that yet. Listed
+  // a namespace at a time, it holds some namespaces' pods before the rest.
+  if (!pods || read === 'loading') {
+    return <MeshBadge state={{ mode: 'unknown', reason: 'pods still loading' }} />;
+  }
   return dash;
 }
 
@@ -91,8 +100,4 @@ function insertBeforeAge(columns: any[], column: any): any[] {
   const ageIndex = columns.findIndex((c: any) => c === 'age' || c?.id === 'age');
   if (ageIndex < 0) return [...columns, column];
   return [...columns.slice(0, ageIndex), column, ...columns.slice(ageIndex)];
-}
-
-export function namespaceMeshBadge(ns: KubeObject) {
-  return <MeshBadge state={namespaceMeshState(ns)} />;
 }

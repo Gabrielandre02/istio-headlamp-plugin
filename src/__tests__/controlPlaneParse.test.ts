@@ -16,19 +16,22 @@ import {
   dataPlaneUnknownReasonText,
   forbiddenDataPlaneNamespaces,
   hasRunningIstiod,
-  hiddenBySettings,
   isIstiod,
   isRunningIstiod,
   istiodDeploymentSummary,
   istiodNamespaces,
   istiodVersion,
   istiodVersions,
+  istiodWhere,
   managedControlPlanes,
   managedLookup,
   managedStatusNote,
   preferRunningIstiods,
+  runningIstiodNamespaces,
   runningMeshConfigNames,
+  sharesMeshConfig,
   stoppedMeshConfigNames,
+  withIstioSystem,
 } from '../lib/controlPlaneParse';
 
 // No replica count: read as 1, the count the API server would have set.
@@ -222,6 +225,33 @@ describe('istiodDeploymentSummary', () => {
   });
 });
 
+describe('sharesMeshConfig', () => {
+  const withEnv = (replicas: number, container: Record<string, unknown>) => ({
+    metadata: { name: 'istiod', namespace: 'istio-system' },
+    spec: { replicas, template: { spec: { containers: [container] } } },
+  });
+  const shared = (value: Record<string, unknown>) => ({
+    env: [{ name: 'SHARED_MESH_CONFIG', ...value }],
+  });
+
+  it('is set where a running istiod merges in another mesh config, or may', () => {
+    expect(sharesMeshConfig([withEnv(1, shared({ value: 'mesh-shared' }))], 'istio-system')).toBe(
+      true
+    );
+    expect(
+      sharesMeshConfig([withEnv(1, shared({ valueFrom: { configMapKeyRef: {} } }))], 'istio-system')
+    ).toBe(true);
+    expect(sharesMeshConfig([withEnv(1, { envFrom: [{}] })], 'istio-system')).toBe(true);
+  });
+
+  it('is not set without one, or for a stopped istiod', () => {
+    expect(sharesMeshConfig([withEnv(1, { env: [] })], 'istio-system')).toBe(false);
+    expect(sharesMeshConfig([withEnv(0, shared({ value: 'mesh-shared' }))], 'istio-system')).toBe(
+      false
+    );
+  });
+});
+
 describe('stoppedMeshConfigNames', () => {
   const rev = (
     name: string,
@@ -380,12 +410,6 @@ describe('controlPlaneNamespaceKnown', () => {
     expect(controlPlaneNamespaceKnown(false, 'complete')).toBe(true);
   });
 
-  // Allowed namespaces limit the lookup without failing it.
-  it('does not trust the fallback after a lookup limited by cluster settings', () => {
-    expect(controlPlaneNamespaceKnown(false, 'complete', true)).toBe(false);
-    expect(controlPlaneNamespaceKnown(true, 'complete', true)).toBe(true);
-  });
-
   // A 500 hides an istiod outside istio-system as well as a 403 does.
   it('does not trust the fallback after a failed or pending lookup', () => {
     expect(controlPlaneNamespaceKnown(false, 'unreadable')).toBe(false);
@@ -420,7 +444,7 @@ describe('dataPlaneStatus', () => {
       cniUnknown: true,
       namespaceUnconfirmed: true,
       listFailed: false,
-      namespaceScoped: false,
+      istiodHidden: false,
       hiddenNamespaces: [],
     });
   });
@@ -444,32 +468,34 @@ describe('dataPlaneStatus', () => {
       cniUnknown: false,
       namespaceUnconfirmed: false,
       listFailed: false,
-      namespaceScoped: false,
+      istiodHidden: false,
       hiddenNamespaces: [],
     });
   });
 
-  // With allowed namespaces set, Headlamp lists only those, so a lookup that
-  // answered in full may still have skipped istiod's namespace.
+  // With allowed namespaces set, a lookup that answered in full may still have
+  // skipped istiod's namespace, so useCoveredList reports it partial.
   it('does not trust a lookup limited by cluster settings that found no running istiod', () => {
-    const status = dataPlaneStatus({ ...discovered, discoveryScoped: true });
+    const limited: DataPlaneInputs = {
+      ...discovered,
+      discovery: 'partial',
+      istiodHidden: true,
+    };
+    const status = dataPlaneStatus(limited);
     expect(status).toMatchObject({
       ztunnelUnknown: true,
       cniUnknown: true,
       namespaceUnconfirmed: true,
-      namespaceScoped: true,
+      istiodHidden: true,
     });
     // A lookup that failed is reported as failed, not as limited by settings.
-    expect(
-      dataPlaneStatus({ ...discovered, discovery: 'partial', discoveryScoped: true })
-    ).toMatchObject({ namespaceUnconfirmed: true, namespaceScoped: false });
-    // A running istiod among the allowed namespaces settles it.
-    const found = dataPlaneStatus({
-      ...discovered,
-      discoveryScoped: true,
-      runningIstiodFound: true,
+    expect(dataPlaneStatus({ ...limited, istiodHidden: false })).toMatchObject({
+      namespaceUnconfirmed: true,
+      istiodHidden: false,
     });
-    expect(found).toMatchObject({ ztunnelUnknown: false, namespaceScoped: false });
+    // A running istiod among the allowed namespaces settles it.
+    const found = dataPlaneStatus({ ...limited, runningIstiodFound: true });
+    expect(found).toMatchObject({ ztunnelUnknown: false, istiodHidden: false });
   });
 
   // Headlamp drops a namespace the settings leave out even from a list that
@@ -582,11 +608,11 @@ describe('dataPlaneUnknownReasons', () => {
     const scoped = {
       ...gap,
       dataPlaneNamespaceUnconfirmed: true,
-      dataPlaneNamespaceScoped: true,
+      dataPlaneIstiodHidden: true,
       dataPlaneHiddenNamespaces: ['istio-system', 'kube-system'],
     };
     expect(dataPlaneUnknownReasonText(scoped)).toEqual([
-      'no running istiod is in the namespaces cluster settings allow, so the namespace it runs in is not known',
+      'the namespace istiod runs in is not known, as cluster settings limit the namespaces listed, and no running istiod is among them',
       'cluster settings leave out istio-system, kube-system',
     ]);
     expect(dataPlaneUnknownDetail(scoped)).toBe(
@@ -848,18 +874,66 @@ describe('managedLookup', () => {
   });
 });
 
+describe('istiodWhere', () => {
+  const found = {
+    istiodFound: true,
+    managedFound: false,
+    runningIstiodFound: true,
+    lookup: 'complete' as const,
+    limitedBySettings: false,
+    istioSystemListed: true,
+    istioSystemRead: true,
+  };
+  const stopped = { ...found, runningIstiodFound: false };
+
+  it('knows the namespace once a running istiod is found with istio-system read', () => {
+    expect(istiodWhere(found)).toBe('known');
+    expect(istiodWhere({ ...found, lookup: 'partial' })).toBe('known');
+  });
+
+  // controlPlaneNamespace prefers istio-system, which was not read.
+  it('leaves it open where istio-system was not read', () => {
+    expect(istiodWhere({ ...found, istioSystemListed: false })).toBe('istio-system-hidden');
+    expect(istiodWhere({ ...found, lookup: 'partial', istioSystemRead: false })).toBe(
+      'istio-system-unread'
+    );
+  });
+
+  // Every namespace read, and no istiod runs: none reads a mesh config.
+  it('tells only stopped istiods apart', () => {
+    expect(istiodWhere(stopped)).toBe('stopped');
+  });
+
+  it('tells the settings apart from a failure', () => {
+    expect(istiodWhere({ ...stopped, lookup: 'partial', limitedBySettings: true })).toBe('hidden');
+    expect(istiodWhere({ ...stopped, lookup: 'unreadable', istioSystemRead: false })).toBe(
+      'not-found'
+    );
+    // istio-system was read and runs no istiod; the rest could not be read.
+    expect(istiodWhere({ ...stopped, lookup: 'unreadable' })).toBe('not-in-istio-system');
+  });
+
+  // A remote or external control plane, or none: unless GKE manages it.
+  it('finds no istiod in a cluster read in full', () => {
+    expect(istiodWhere({ ...stopped, istiodFound: false })).toBe('none');
+    expect(istiodWhere({ ...stopped, istiodFound: false, managedFound: true })).toBe('known');
+  });
+});
+
 describe('controlPlaneStatus', () => {
   const READ: ControlPlaneInputs = {
     istiodFound: true,
     managedFound: false,
     namespaceLoading: false,
     namespaceUnknown: false,
+    namespaceKnown: true,
+    runningIstiodFound: true,
     namespaceDenied: false,
     deploymentsLoading: false,
     deploymentErrors: [],
     revisions: 'settled',
   };
-  const missing = { ...READ, istiodFound: false };
+  const missing = { ...READ, istiodFound: false, runningIstiodFound: false };
   const forbidden = [{ status: 403 }];
 
   it('reports a found istiod as settled', () => {
@@ -873,6 +947,16 @@ describe('controlPlaneStatus', () => {
 
   it('does not wait for the revision probe once istiod is found', () => {
     expect(controlPlaneStatus({ ...READ, revisions: 'pending' }).loading).toBe(false);
+  });
+
+  // The live istiod may run in a namespace the lookup did not read, whether
+  // the settings or a 403 kept it out, so a stopped one says nothing of it.
+  it('does not take a stopped istiod as the control plane where istiod was not found', () => {
+    const stoppedOnly = { ...READ, runningIstiodFound: false, namespaceKnown: false };
+    expect(controlPlaneStatus(stoppedOnly).unknown).toBe(true);
+    expect(controlPlaneStatus({ ...stoppedOnly, namespaceKnown: true }).unknown).toBe(false);
+    expect(controlPlaneStatus({ ...stoppedOnly, runningIstiodFound: true }).unknown).toBe(false);
+    expect(controlPlaneStatus({ ...stoppedOnly, managedFound: true }).unknown).toBe(false);
   });
 
   // Without this a GKE managed mesh flashed "No istiod" before its
@@ -1019,19 +1103,29 @@ describe('istiodVersion', () => {
   });
 });
 
-describe('hiddenBySettings', () => {
-  const allowed: Record<string, string[]> = { a: ['shop'], b: [] };
-  const allowedFor = (cluster: string) => allowed[cluster] ?? [];
-
-  it('names the namespaces a cluster with allowed namespaces leaves out', () => {
-    expect(hiddenBySettings(['istio-system', 'shop'], ['a'], allowedFor)).toEqual(['istio-system']);
+describe('runningIstiodNamespaces', () => {
+  // Only stopped istiods in both: istiod runs in neither.
+  it('leaves out namespaces whose istiods are all scaled to zero', () => {
+    expect(
+      runningIstiodNamespaces([
+        scaledTo(0, istiod('istio-system')),
+        scaledTo(0, istiod('istio-canary')),
+      ])
+    ).toEqual([]);
+    expect(
+      runningIstiodNamespaces([istiod('istio-system'), scaledTo(0, istiod('istio-old'))])
+    ).toEqual(['istio-system']);
   });
+});
 
-  it('hides nothing in a cluster without allowed namespaces', () => {
-    expect(hiddenBySettings(['istio-system'], ['b'], allowedFor)).toEqual([]);
-  });
-
-  it('counts a namespace hidden in any selected cluster', () => {
-    expect(hiddenBySettings(['istio-system'], ['a', 'b'], allowedFor)).toEqual(['istio-system']);
+describe('withIstioSystem', () => {
+  // The cluster-wide lookup was refused; istio-system still answered.
+  it('adds what istio-system holds that the cluster-wide lookup did not find', () => {
+    const inSystem = [istiod('istio-system')];
+    expect(withIstioSystem([], inSystem)).toEqual(inSystem);
+    expect(withIstioSystem(inSystem, [istiod('istio-system')])).toHaveLength(1);
+    // The same name in another cluster is another istiod.
+    const inB = { ...istiod('istio-system'), cluster: 'b' };
+    expect(withIstioSystem([{ ...istiod('istio-system'), cluster: 'a' }], [inB])).toHaveLength(2);
   });
 });

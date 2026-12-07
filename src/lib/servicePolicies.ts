@@ -14,8 +14,13 @@
  * Selector-based policies match pods, not Services, so they are left to the
  * Pod page.
  */
-import { hasProgrammedAddress } from './l7decision';
-import { WAYPOINT_FOR } from './labels';
+import {
+  GatewayListener,
+  hasProgrammedAddress,
+  waypointAdmits,
+  WaypointClass,
+  waypointHandles,
+} from './l7decision';
 import { waypointRefMatch } from './waypointPolicies';
 
 export interface PolicyLike {
@@ -51,23 +56,13 @@ export function policiesForService<P extends PolicyLike>(policies: P[], svc: Ser
   });
 }
 
-interface GatewayListener {
-  port?: number;
-  protocol?: string;
-  allowedRoutes?: {
-    namespaces?: {
-      from?: string;
-      selector?: { matchLabels?: Record<string, string>; matchExpressions?: unknown[] };
-    };
-  };
-}
-
 export interface WaypointGateway {
   metadata: {
     name?: string;
     namespace?: string;
     generation?: number;
     labels?: Record<string, string>;
+    annotations?: Record<string, string>;
   };
   jsonData?: {
     spec?: { gatewayClassName?: string; listeners?: GatewayListener[] };
@@ -97,9 +92,15 @@ export function waypointUse(
   gateway: WaypointGateway,
   serviceNamespace: string,
   /** The Service's Namespace labels; null when not readable. */
-  namespaceLabels: Record<string, string> | null
+  namespaceLabels: Record<string, string> | null,
+  /** Its GatewayClass (`waypointClassOf`); null when not read. */
+  waypointClass: WaypointClass | null
 ): WaypointUse {
-  const handles = gateway.metadata.labels?.[WAYPOINT_FOR] ?? 'service';
+  const unreadClass = ', as the GatewayClasses could not be read';
+  const handles = waypointHandles(gateway, waypointClass);
+  if (handles === undefined) {
+    return { state: 'unconfirmed', reason: `the traffic it handles is not known${unreadClass}` };
+  }
   if (handles !== 'service' && handles !== 'all') {
     return { state: 'bypassed', reason: `it handles ${handles} traffic, not Service traffic` };
   }
@@ -109,41 +110,16 @@ export function waypointUse(
   if (!hasProgrammedAddress(gateway)) {
     return { state: 'unconfirmed', reason: 'its address is not confirmed as programmed' };
   }
-  // istiod reads allowedRoutes from the HBONE listener (port 15008) only, and
-  // without one treats the waypoint as Same (pilot/pkg/serviceregistry/kube/
-  // controller/ambient/waypoints.go, makeAllowedRoutes).
-  const hbone = (gateway.jsonData?.spec?.listeners ?? []).find(
-    l => l.protocol === 'HBONE' || l.port === 15008
-  );
-  const namespaces = hbone?.allowedRoutes?.namespaces;
-  let allowed: boolean | undefined;
-  switch (namespaces?.from ?? 'Same') {
-    case 'All':
-      allowed = true;
-      break;
-    case 'Same':
-      allowed = gateway.metadata.namespace === serviceNamespace;
-      break;
-    case 'Selector': {
-      const selector = namespaces?.selector;
-      allowed =
-        selector?.matchExpressions?.length || namespaceLabels === null
-          ? undefined
-          : Object.entries(selector?.matchLabels ?? {}).every(
-              ([key, value]) => namespaceLabels[key] === value
-            );
-      break;
-    }
-    default:
-      allowed = undefined;
-  }
+  const allowed = waypointAdmits(gateway, serviceNamespace, namespaceLabels, waypointClass);
   if (allowed) {
     return { state: 'serves', gatewayClassName: gateway.jsonData?.spec?.gatewayClassName };
   }
   if (allowed === undefined) {
     return {
       state: 'unconfirmed',
-      reason: `whether it allows Services from namespace ${serviceNamespace} is not known`,
+      reason: `whether it allows Services from namespace ${serviceNamespace} is not known${
+        waypointClass === null ? unreadClass : ''
+      }`,
     };
   }
   return {

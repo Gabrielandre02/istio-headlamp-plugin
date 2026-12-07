@@ -27,12 +27,16 @@ describe('policiesForService', () => {
   });
 
   it('includes a policy targeting the waypoint the Service uses', () => {
-    const p = ap('shop', 'targetRef', [{ kind: 'Gateway', name: 'shop-waypoint' }]);
+    const p = ap('shop', 'targetRef', [
+      { kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'shop-waypoint' },
+    ]);
     expect(policiesForService([p], REVIEWS)).toEqual([p]);
   });
 
   it('skips a waypoint policy when the Service has no waypoint', () => {
-    const p = ap('shop', 'targetRef', [{ kind: 'Gateway', name: 'shop-waypoint' }]);
+    const p = ap('shop', 'targetRef', [
+      { kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'shop-waypoint' },
+    ]);
     expect(policiesForService([p], { ...REVIEWS, waypoint: undefined })).toEqual([]);
   });
 
@@ -57,10 +61,15 @@ describe('policiesForService', () => {
   it('takes a waypoint policy only from the waypoint namespace, as istiod does', () => {
     // A ref may not name another namespace; istiod skips it rather than follow it.
     const fromElsewhere = ap('legacy', 'targetRef', [
-      { kind: 'Gateway', name: 'shop-waypoint', namespace: 'shop' },
+      {
+        kind: 'Gateway',
+        group: 'gateway.networking.k8s.io',
+        name: 'shop-waypoint',
+        namespace: 'shop',
+      },
     ]);
     const emptyNamespace = ap('shop', 'targetRef', [
-      { kind: 'Gateway', name: 'shop-waypoint', namespace: '' },
+      { kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'shop-waypoint', namespace: '' },
     ]);
     expect(policiesForService([fromElsewhere, emptyNamespace], REVIEWS)).toEqual([emptyNamespace]);
   });
@@ -130,36 +139,40 @@ describe('waypointUse', () => {
   });
 
   it('serves Services in its own namespace by default', () => {
-    expect(waypointUse(gateway(), 'shop', {})).toEqual({
+    expect(waypointUse(gateway(), 'shop', {}, {})).toEqual({
       state: 'serves',
       gatewayClassName: 'istio-waypoint',
     });
   });
 
   it('is bypassed for a Service when it handles workload traffic only', () => {
-    expect(waypointUse(gateway({ waypointFor: 'workload' }), 'shop', {}).state).toBe('bypassed');
-    expect(waypointUse(gateway({ waypointFor: 'all' }), 'shop', {}).state).toBe('serves');
+    expect(waypointUse(gateway({ waypointFor: 'workload' }), 'shop', {}, {}).state).toBe(
+      'bypassed'
+    );
+    expect(waypointUse(gateway({ waypointFor: 'all' }), 'shop', {}, {}).state).toBe('serves');
   });
 
   // "the named waypoint does not exist or has no address": traffic skips it.
   it('is bypassed without an address', () => {
-    expect(waypointUse(gateway({ addresses: [] }), 'shop', {})).toEqual({
+    expect(waypointUse(gateway({ addresses: [] }), 'shop', {}, {})).toEqual({
       state: 'bypassed',
       reason: 'it has no address',
     });
   });
 
   it('cannot confirm an address from stale status', () => {
-    expect(waypointUse(gateway({ observedGeneration: 0 }), 'shop', {}).state).toBe('unconfirmed');
+    expect(waypointUse(gateway({ observedGeneration: 0 }), 'shop', {}, {}).state).toBe(
+      'unconfirmed'
+    );
   });
 
   // Gateway API defaults allowedRoutes to the Gateway's own namespace.
   it('is bypassed by a Service in another namespace unless allowedRoutes admits it', () => {
-    expect(waypointUse(gateway({ namespace: 'infra' }), 'shop', {}).state).toBe('bypassed');
+    expect(waypointUse(gateway({ namespace: 'infra' }), 'shop', {}, {}).state).toBe('bypassed');
     const all = [
       { port: 15008, protocol: 'HBONE', allowedRoutes: { namespaces: { from: 'All' } } },
     ];
-    expect(waypointUse(gateway({ namespace: 'infra', listeners: all }), 'shop', {}).state).toBe(
+    expect(waypointUse(gateway({ namespace: 'infra', listeners: all }), 'shop', {}, {}).state).toBe(
       'serves'
     );
   });
@@ -175,9 +188,9 @@ describe('waypointUse', () => {
       },
     ];
     const gw = gateway({ namespace: 'infra', listeners: selector });
-    expect(waypointUse(gw, 'shop', { mesh: 'on' }).state).toBe('serves');
-    expect(waypointUse(gw, 'shop', { mesh: 'off' }).state).toBe('bypassed');
-    expect(waypointUse(gw, 'shop', null).state).toBe('unconfirmed');
+    expect(waypointUse(gw, 'shop', { mesh: 'on' }, {}).state).toBe('serves');
+    expect(waypointUse(gw, 'shop', { mesh: 'off' }, {}).state).toBe('bypassed');
+    expect(waypointUse(gw, 'shop', null, {}).state).toBe('unconfirmed');
   });
 
   // istiod reads the HBONE listener only, and takes Same without one.
@@ -187,14 +200,14 @@ describe('waypointUse', () => {
       { name: 'http', port: 80, protocol: 'HTTP', allowedRoutes: { namespaces: { from: 'All' } } },
       { name: 'mesh', port: 15008, protocol: 'HBONE' },
     ];
-    expect(waypointUse(gateway({ namespace: 'infra', listeners }), 'shop', {}).state).toBe(
+    expect(waypointUse(gateway({ namespace: 'infra', listeners }), 'shop', {}, {}).state).toBe(
       'bypassed'
     );
   });
 
   it('takes Same when there is no HBONE listener', () => {
-    expect(waypointUse(gateway({ listeners: [] }), 'shop', {}).state).toBe('serves');
-    expect(waypointUse(gateway({ namespace: 'infra', listeners: [] }), 'shop', {}).state).toBe(
+    expect(waypointUse(gateway({ listeners: [] }), 'shop', {}, {}).state).toBe('serves');
+    expect(waypointUse(gateway({ namespace: 'infra', listeners: [] }), 'shop', {}, {}).state).toBe(
       'bypassed'
     );
   });
@@ -210,7 +223,7 @@ describe('waypointUse', () => {
       },
     ];
     expect(
-      waypointUse(gateway({ namespace: 'infra', listeners: expressions }), 'shop', {}).state
+      waypointUse(gateway({ namespace: 'infra', listeners: expressions }), 'shop', {}, {}).state
     ).toBe('unconfirmed');
   });
 });

@@ -15,6 +15,10 @@ export const SIDECAR_INJECT_ANNOTATION = 'sidecar.istio.io/inject';
 export const USE_WAYPOINT = 'istio.io/use-waypoint';
 export const USE_WAYPOINT_NAMESPACE = 'istio.io/use-waypoint-namespace';
 export const WAYPOINT_FOR = 'istio.io/waypoint-for';
+/** A field selector no object matches, for a list a hook must make but does not need. */
+export const NO_OBJECT = 'metadata.name=-';
+/** Binds a waypoint's inbound traffic to another listener (pilot/pkg/serviceregistry/ambient/waypoints.go). */
+export const WAYPOINT_INBOUND_BINDING = 'ambient.istio.io/waypoint-inbound-binding';
 
 export const WAYPOINT_GATEWAY_CLASS = 'istio-waypoint';
 

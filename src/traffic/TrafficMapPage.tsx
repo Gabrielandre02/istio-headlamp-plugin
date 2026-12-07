@@ -65,6 +65,7 @@ import {
 } from '../lib/trafficGraph';
 import { groupId, Layout, layoutGraph, NODE_H, NODE_W } from '../lib/trafficLayout';
 import { DEFAULT_WINDOW, Window, WINDOWS } from '../lib/trafficQuery';
+import { useCoveredList } from '../lib/useReadScope';
 import {
   EdgeData,
   edgeStyle,
@@ -265,9 +266,9 @@ function WorkloadKinds(props: {
   onChange: (namespace: string, kinds: Map<string, string>) => void;
 }) {
   const { namespace, onChange } = props;
-  const [deployments] = K8s.ResourceClasses.Deployment.useList({ namespace });
-  const [statefulSets] = K8s.ResourceClasses.StatefulSet.useList({ namespace });
-  const [daemonSets] = K8s.ResourceClasses.DaemonSet.useList({ namespace });
+  const [deployments] = useCoveredList(K8s.ResourceClasses.Deployment, { namespace }).query;
+  const [statefulSets] = useCoveredList(K8s.ResourceClasses.StatefulSet, { namespace }).query;
+  const [daemonSets] = useCoveredList(K8s.ResourceClasses.DaemonSet, { namespace }).query;
   useEffect(() => {
     const kinds = new Map<string, string>();
     for (const o of [...(deployments ?? []), ...(statefulSets ?? []), ...(daemonSets ?? [])]) {

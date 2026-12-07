@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { l7Requirements } from '../lib/analyze';
-import { isDryRun, L7Inputs, L7Subject, resolveL7Coverage } from '../lib/l7decision';
+import {
+  isDryRun,
+  istiodTrustDomainSupport,
+  L7Inputs,
+  L7Subject,
+  resolveL7Coverage,
+  waypointAdmits,
+  waypointClassOf,
+  waypointHandles,
+} from '../lib/l7decision';
 import { enforcementLabel } from '../lib/l7label';
 import { AuthorizationRule } from '../resources/types';
 import { unreadable, withDefaultTag, withoutDefaultTag } from './injectorFixtures';
@@ -65,6 +74,7 @@ const READY: L7Inputs = {
   rootNamespace: 'istio-system',
   pods: [selectedPod('reviews', 'shop')],
   podsComplete: true,
+  gatewayClasses: [],
 };
 
 /** A namespace whose pods get sidecars, in a cluster that also runs ztunnel. */
@@ -108,7 +118,9 @@ describe('resolveL7Coverage', () => {
 
   it('accepts a programmed Gateway condition for the current generation', () => {
     const result = resolveL7Coverage(
-      policy({ targetRefs: [{ kind: 'Gateway', name: 'shop-ingress' }] }),
+      policy({
+        targetRefs: [{ kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'shop-ingress' }],
+      }),
       { ...READY, gateways: [waypoint('shop-ingress', 'shop')], waypoints: [] }
     );
     expect(result).toMatchObject({ state: 'covered', through: 'gateway' });
@@ -121,11 +133,18 @@ describe('resolveL7Coverage', () => {
       metadata: { ...fresh.metadata, generation: 2 },
     };
     expect(
-      resolveL7Coverage(policy({ targetRefs: [{ kind: 'Gateway', name: 'shop-ingress' }] }), {
-        ...READY,
-        gateways: [stale],
-        waypoints: [],
-      }).state
+      resolveL7Coverage(
+        policy({
+          targetRefs: [
+            { kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'shop-ingress' },
+          ],
+        }),
+        {
+          ...READY,
+          gateways: [stale],
+          waypoints: [],
+        }
+      ).state
     ).toBe('unknown');
   });
 
@@ -141,11 +160,18 @@ describe('resolveL7Coverage', () => {
       },
     };
     expect(
-      resolveL7Coverage(policy({ targetRefs: [{ kind: 'Gateway', name: 'shop-ingress' }] }), {
-        ...READY,
-        gateways: [unprogrammed],
-        waypoints: [],
-      }).state
+      resolveL7Coverage(
+        policy({
+          targetRefs: [
+            { kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'shop-ingress' },
+          ],
+        }),
+        {
+          ...READY,
+          gateways: [unprogrammed],
+          waypoints: [],
+        }
+      ).state
     ).toBe('unknown');
   });
 
@@ -165,11 +191,18 @@ describe('resolveL7Coverage', () => {
       },
     };
     expect(
-      resolveL7Coverage(policy({ targetRefs: [{ kind: 'Gateway', name: 'shop-ingress' }] }), {
-        ...READY,
-        gateways: [incomplete],
-        waypoints: [],
-      }).state
+      resolveL7Coverage(
+        policy({
+          targetRefs: [
+            { kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'shop-ingress' },
+          ],
+        }),
+        {
+          ...READY,
+          gateways: [incomplete],
+          waypoints: [],
+        }
+      ).state
     ).toBe('unknown');
   });
 
@@ -192,7 +225,11 @@ describe('resolveL7Coverage', () => {
 
   it('does not call a Gateway target missing when the Gateway list was denied', () => {
     const result = resolveL7Coverage(
-      policy({ targetRefs: [{ kind: 'Gateway', name: 'shop-waypoint' }] }),
+      policy({
+        targetRefs: [
+          { kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'shop-waypoint' },
+        ],
+      }),
       { ...READY, gateways: [], waypoints: [], gatewayUnknown: true }
     );
     expect(result.state).toBe('unknown');
@@ -224,7 +261,7 @@ describe('resolveL7Coverage', () => {
   it('reads an empty targetRef namespace as the policy namespace', () => {
     for (const ref of [
       { kind: 'Service', name: 'reviews' },
-      { kind: 'Gateway', name: 'shop-waypoint' },
+      { kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'shop-waypoint' },
     ]) {
       const unset = resolveL7Coverage(policy({ targetRefs: [ref] }), READY);
       expect(unset.state).not.toBe('unknown');
@@ -436,26 +473,287 @@ describe('resolveL7Coverage', () => {
 
   it('accepts an ingress Gateway as terminating L7 itself', () => {
     const result = resolveL7Coverage(
-      policy({ targetRefs: [{ kind: 'Gateway', name: 'shop-ingress' }] }),
+      policy({
+        targetRefs: [{ kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'shop-ingress' }],
+      }),
       { ...READY, gateways: [waypoint('shop-ingress', 'shop', 'gw-uid')], waypoints: [] }
     );
     expect(result).toMatchObject({ state: 'covered', through: 'gateway' });
   });
 
+  // pkg/config/model.go reads a missing group as core, which no Gateway is.
+  it('does not match a Gateway targetRef with no group', () => {
+    const result = resolveL7Coverage(
+      policy({ targetRefs: [{ kind: 'Gateway', name: 'shop-ingress' }] }),
+      READY
+    );
+    expect(result.state === 'unknown' && result.reason).toContain('invalid resource references');
+  });
+
   it('reports a Gateway targetRef pointing at nothing as dangling', () => {
     const result = resolveL7Coverage(
-      policy({ targetRefs: [{ kind: 'Gateway', name: 'missing-gw' }] }),
+      policy({
+        targetRefs: [{ kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'missing-gw' }],
+      }),
       READY
     );
     expect(result).toMatchObject({ state: 'dangling', targetKind: 'Gateway' });
+  });
+
+  // A Gateway in a namespace the cluster settings leave out was never read. A
+  // Gateway ref names the policy's own namespace, opened here by its URL.
+  it('cannot tell a missing Gateway from one the cluster settings hide', () => {
+    const target = policy({
+      targetRefs: [{ kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'gw' }],
+    });
+    expect(
+      resolveL7Coverage(target, { ...READY, namespaceListed: ns => ns !== 'shop' })
+    ).toMatchObject({
+      state: 'unknown',
+      reason: 'shop/gw is in a namespace that cluster settings leave out',
+    });
+    // Listed and still not found, it is dangling.
+    expect(resolveL7Coverage(target, READY)).toMatchObject({ state: 'dangling' });
+  });
+
+  // Cluster b's Gateway of the same name is another mesh's and proves nothing.
+  it("does not take another cluster's Gateway for the policy's own", () => {
+    const target = policy({
+      cluster: 'a',
+      targetRefs: [{ kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'gw' }],
+    });
+    const elsewhere = { ...waypoint('gw', 'shop', 'b-gw'), cluster: 'b' };
+    expect(
+      resolveL7Coverage(target, {
+        ...READY,
+        gateways: [elsewhere],
+        waypoints: [elsewhere],
+        namespaceListed: ns => ns !== 'shop',
+      })
+    ).toMatchObject({ state: 'unknown' });
+    const here = { ...waypoint('gw', 'shop', 'a-gw'), cluster: 'a' };
+    expect(
+      resolveL7Coverage(target, { ...READY, gateways: [here], waypoints: [here] })
+    ).toMatchObject({ state: 'covered' });
+  });
+
+  it("does not take another cluster's waypoint for the Service's own", () => {
+    const services = [
+      service('reviews', 'shop', {
+        'istio.io/use-waypoint': 'wp',
+        'istio.io/use-waypoint-namespace': 'infra',
+      }),
+    ];
+    const elsewhere = { ...waypoint('wp', 'infra', 'b-wp'), cluster: 'b' };
+    expect(
+      resolveL7Coverage(policy({ cluster: 'a' }), {
+        ...READY,
+        services,
+        waypoints: [elsewhere],
+        gateways: [elsewhere],
+        namespaceListed: ns => ns !== 'infra',
+      })
+    ).toMatchObject({ state: 'unknown' });
+  });
+
+  // A typo in a listed namespace is certain; a hidden waypoint must not hide it.
+  it('reports a waypoint missing from a listed namespace before a hidden one', () => {
+    const targets = policy({
+      targetRefs: [
+        { kind: 'Service', name: 'reviews' },
+        { kind: 'Service', name: 'ratings' },
+      ],
+    });
+    const services = [
+      service('reviews', 'shop', { 'istio.io/use-waypoint': 'wp-typo' }),
+      service('ratings', 'shop', {
+        'istio.io/use-waypoint': 'wp',
+        'istio.io/use-waypoint-namespace': 'infra',
+      }),
+    ];
+    const hidden = (ns: string) => ns !== 'infra';
+    expect(
+      resolveL7Coverage(targets, { ...READY, waypoints: [], services, namespaceListed: hidden })
+    ).toMatchObject({ state: 'dangling', missing: ['shop/wp-typo'] });
+  });
+
+  it('names several hidden waypoints in the plural', () => {
+    const services = ['wp1', 'wp2'].map((wp, i) =>
+      service(`svc${i}`, 'shop', {
+        'istio.io/use-waypoint': wp,
+        'istio.io/use-waypoint-namespace': 'infra',
+      })
+    );
+    const targets = policy({
+      targetRefs: [
+        { kind: 'Service', name: 'svc0' },
+        { kind: 'Service', name: 'svc1' },
+      ],
+    });
+    expect(
+      resolveL7Coverage(targets, {
+        ...READY,
+        waypoints: [],
+        services,
+        namespaceListed: ns => ns !== 'infra',
+      })
+    ).toMatchObject({
+      state: 'unknown',
+      reason: 'infra/wp1, infra/wp2 are in a namespace that cluster settings leave out',
+    });
+  });
+
+  // Another cluster's namespace of the same name carries other labels.
+  it("reads the policy's namespace in the policy's own cluster", () => {
+    const here = {
+      ...namespace('shop', { 'istio.io/use-waypoint': 'shop-waypoint' }),
+      cluster: 'a',
+    };
+    const elsewhere = { ...namespace('shop'), cluster: 'b' };
+    const result = resolveL7Coverage(policy({ cluster: 'a' }), {
+      ...READY,
+      namespaces: [elsewhere, here],
+      services: [service('reviews', 'shop')],
+    });
+    expect(result).toMatchObject({ state: 'covered', through: 'waypoint' });
+  });
+
+  // With one cluster, either side may carry no cluster name.
+  it('matches a Gateway when either side has no cluster name', () => {
+    const target = policy({
+      targetRefs: [{ kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'gw' }],
+    });
+    const named = { ...waypoint('gw', 'shop', 'a-gw'), cluster: 'a' };
+    expect(resolveL7Coverage(target, { ...READY, gateways: [named] })).toMatchObject({
+      state: 'covered',
+    });
+    const unnamed = waypoint('gw', 'shop', 'gw');
+    expect(
+      resolveL7Coverage({ ...target, cluster: 'a' }, { ...READY, gateways: [unnamed] })
+    ).toMatchObject({ state: 'covered' });
+  });
+
+  it('cannot tell a missing waypoint from one the cluster settings hide', () => {
+    const services = [
+      service('reviews', 'shop', {
+        'istio.io/use-waypoint': 'wp',
+        'istio.io/use-waypoint-namespace': 'infra',
+      }),
+    ];
+    const result = resolveL7Coverage(policy(), {
+      ...READY,
+      waypoints: [],
+      services,
+      namespaceListed: ns => ns !== 'infra',
+    });
+    expect(result).toMatchObject({ state: 'unknown' });
+    expect(resolveL7Coverage(policy(), { ...READY, waypoints: [], services })).toMatchObject({
+      state: 'dangling',
+      missing: ['infra/wp'],
+    });
+  });
+
+  // pilot/pkg/serviceregistry/ambient/waypoints.go refuses a Service from a
+  // namespace the waypoint's HBONE listener does not admit; Same by default.
+  describe('a waypoint in another namespace', () => {
+    const services = [
+      service('reviews', 'shop', {
+        'istio.io/use-waypoint': 'wp',
+        'istio.io/use-waypoint-namespace': 'infra',
+      }),
+    ];
+    const admitting = (namespaces: Record<string, unknown>) => {
+      const wp = waypoint('wp', 'infra');
+      return {
+        ...wp,
+        jsonData: {
+          ...wp.jsonData,
+          spec: { listeners: [{ protocol: 'HBONE', port: 15008, allowedRoutes: { namespaces } }] },
+        },
+      };
+    };
+    const coverageWith = (wp: ReturnType<typeof waypoint>) =>
+      resolveL7Coverage(policy(), { ...READY, waypoints: [wp], services });
+
+    it('does not cover a Service the waypoint does not admit', () => {
+      expect(coverageWith(waypoint('wp', 'infra'))).toMatchObject({
+        state: 'unenforced',
+        services: ['shop/reviews'],
+        refusingWaypoints: ['infra/wp'],
+      });
+    });
+
+    it('covers one it admits', () => {
+      expect(coverageWith(admitting({ from: 'All' }))).toMatchObject({ state: 'covered' });
+      expect(
+        coverageWith(
+          admitting({
+            from: 'Selector',
+            selector: { matchLabels: { 'istio.io/dataplane-mode': 'ambient' } },
+          })
+        )
+      ).toMatchObject({ state: 'covered' });
+    });
+
+    it('cannot tell for a selector with expressions', () => {
+      const result = coverageWith(
+        admitting({ from: 'Selector', selector: { matchExpressions: [{}] } })
+      );
+      expect(result.state === 'unknown' && result.reason).toBe(
+        'whether infra/wp allows Services from namespace shop is not known'
+      );
+    });
+  });
+
+  // A target with no waypoint is unenforced for certain; an open one must
+  // not turn that into "not known".
+  it('reports a target with no waypoint beside one it cannot tell for', () => {
+    const wp = waypoint('wp', 'infra');
+    const open = {
+      ...wp,
+      jsonData: {
+        ...wp.jsonData,
+        spec: {
+          listeners: [
+            {
+              protocol: 'HBONE',
+              port: 15008,
+              allowedRoutes: {
+                namespaces: { from: 'Selector', selector: { matchExpressions: [{}] } },
+              },
+            },
+          ],
+        },
+      },
+    };
+    const result = resolveL7Coverage(
+      policy({
+        targetRefs: [
+          { kind: 'Service', name: 'reviews' },
+          { kind: 'Service', name: 'ratings' },
+        ],
+      }),
+      {
+        ...READY,
+        waypoints: [open],
+        services: [
+          service('reviews', 'shop', {
+            'istio.io/use-waypoint': 'wp',
+            'istio.io/use-waypoint-namespace': 'infra',
+          }),
+          service('ratings', 'shop', { 'istio.io/use-waypoint': 'none' }),
+        ],
+      }
+    );
+    expect(result).toMatchObject({ state: 'unenforced', services: ['shop/ratings'] });
   });
 
   it('does not report all Gateway targets covered when one is missing', () => {
     const result = resolveL7Coverage(
       policy({
         targetRefs: [
-          { kind: 'Gateway', name: 'shop-ingress' },
-          { kind: 'Gateway', name: 'missing-gw' },
+          { kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'shop-ingress' },
+          { kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'missing-gw' },
         ],
       }),
       { ...READY, gateways: [waypoint('shop-ingress', 'shop', 'gw-uid')], waypoints: [] }
@@ -471,11 +769,18 @@ describe('resolveL7Coverage', () => {
       },
     };
     expect(
-      resolveL7Coverage(policy({ targetRefs: [{ kind: 'Gateway', name: 'shop-ingress' }] }), {
-        ...READY,
-        gateways: [unaddressed],
-        waypoints: [],
-      }).state
+      resolveL7Coverage(
+        policy({
+          targetRefs: [
+            { kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'shop-ingress' },
+          ],
+        }),
+        {
+          ...READY,
+          gateways: [unaddressed],
+          waypoints: [],
+        }
+      ).state
     ).toBe('unknown');
   });
 
@@ -483,7 +788,7 @@ describe('resolveL7Coverage', () => {
     const result = resolveL7Coverage(
       policy({
         targetRefs: [
-          { kind: 'Gateway', name: 'shop-ingress' },
+          { kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'shop-ingress' },
           { kind: 'Service', name: 'reviews' },
         ],
       }),
@@ -494,7 +799,16 @@ describe('resolveL7Coverage', () => {
 
   it('does not credit a cross-namespace Gateway targetRef', () => {
     const result = resolveL7Coverage(
-      policy({ targetRefs: [{ kind: 'Gateway', name: 'shared', namespace: 'other' }] }),
+      policy({
+        targetRefs: [
+          {
+            kind: 'Gateway',
+            group: 'gateway.networking.k8s.io',
+            name: 'shared',
+            namespace: 'other',
+          },
+        ],
+      }),
       { ...READY, gateways: [waypoint('shared', 'other')], waypoints: [] }
     );
     expect(result.state).toBe('unknown');
@@ -551,16 +865,25 @@ describe('an unread ztunnel', () => {
   it('still checks a Gateway target', () => {
     expect(
       resolveL7Coverage(
-        policy({ targetRefs: [{ kind: 'Gateway', name: 'missing-gw' }] }),
+        policy({
+          targetRefs: [{ kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'missing-gw' }],
+        }),
         unreadable
       )
     ).toMatchObject({ state: 'dangling', targetKind: 'Gateway' });
     expect(
-      resolveL7Coverage(policy({ targetRefs: [{ kind: 'Gateway', name: 'shop-ingress' }] }), {
-        ...unreadable,
-        gateways: [waypoint('shop-ingress', 'shop', 'gw-uid')],
-        waypoints: [],
-      })
+      resolveL7Coverage(
+        policy({
+          targetRefs: [
+            { kind: 'Gateway', group: 'gateway.networking.k8s.io', name: 'shop-ingress' },
+          ],
+        }),
+        {
+          ...unreadable,
+          gateways: [waypoint('shop-ingress', 'shop', 'gw-uid')],
+          waypoints: [],
+        }
+      )
     ).toMatchObject({ state: 'covered', through: 'gateway' });
   });
 
@@ -1236,7 +1559,7 @@ describe('review follow-ups', () => {
     const unconfirmed = { ...READY, ambientUnknown: true, rootVerified: false };
     const result = resolveL7Coverage(selectorPolicy('DENY', [paths]), {
       ...unconfirmed,
-      controlPlaneNamespaceUnknown: true,
+      istiodWhere: 'not-found',
     });
     expect(result.state === 'unknown' && result.reason).toContain(
       'the namespace istiod runs in could not be found'
@@ -1478,6 +1801,174 @@ describe('source.trustDomain at ztunnel, by istiod version', () => {
     };
     expect(resolveL7Coverage(dryRun, { ...READY, trustDomainSupport: 'unknown' }).state).toBe(
       'dry-run'
+    );
+  });
+});
+
+// pilot/pkg/serviceregistry/ambient/waypoints.go: makeAllowedRoutes and
+// makeWaypointSelector, as istiod reads them.
+describe('waypointAdmits', () => {
+  const withListener = (
+    listener: Record<string, unknown>,
+    annotations?: Record<string, string>
+  ) => ({
+    metadata: { namespace: 'infra', ...(annotations ? { annotations } : {}) },
+    jsonData: { spec: { listeners: [listener] } },
+  });
+
+  it('reads only the listener with protocol HBONE and port 15008', () => {
+    const all = { allowedRoutes: { namespaces: { from: 'All' } } };
+    expect(
+      waypointAdmits(withListener({ protocol: 'HBONE', port: 15008, ...all }), 'shop', {}, {})
+    ).toBe(true);
+    // Another port: no HBONE listener, so Same.
+    expect(
+      waypointAdmits(withListener({ protocol: 'HBONE', port: 15009, ...all }), 'shop', {}, {})
+    ).toBe(false);
+  });
+
+  it('admits nothing for a Selector with no selector', () => {
+    const listener = {
+      protocol: 'HBONE',
+      port: 15008,
+      allowedRoutes: { namespaces: { from: 'Selector' } },
+    };
+    expect(waypointAdmits(withListener(listener), 'shop', {}, {})).toBe(false);
+  });
+
+  // getGatewayOrGatewayClassAnnotation: the Gateway's, else its class's.
+  // makeInboundBinding and findBoundListener: a port binding picks that
+  // listener, on the Gateway or else its class; without it, the HBONE one.
+  it('follows the listener an inbound binding names', () => {
+    const hbone = {
+      protocol: 'HBONE',
+      port: 15008,
+      allowedRoutes: { namespaces: { from: 'All' } },
+    };
+    const bound = { protocol: 'HTTP', port: 15088 };
+    const gw = (annotations?: Record<string, string>) => ({
+      metadata: { namespace: 'infra', ...(annotations ? { annotations } : {}) },
+      jsonData: { spec: { listeners: [hbone, bound] } },
+    });
+    const binding = { 'ambient.istio.io/waypoint-inbound-binding': 'PROXY/15088' };
+    expect(waypointAdmits(gw(binding), 'shop', {}, {})).toBe(false);
+    expect(waypointAdmits(gw(), 'shop', {}, { annotations: binding })).toBe(false);
+    expect(waypointAdmits(gw(), 'shop', {}, {})).toBe(true);
+    // A value istiod rejects is no binding.
+    expect(
+      waypointAdmits(gw({ 'ambient.istio.io/waypoint-inbound-binding': 'TCP' }), 'shop', {}, {})
+    ).toBe(true);
+  });
+
+  // Unread, the class may bind any listener: the answer holds where all agree.
+  it('decides without the class where every listener agrees', () => {
+    const listener = { protocol: 'HBONE', port: 15008 };
+    expect(waypointAdmits(withListener(listener), 'infra', {}, null)).toBe(true);
+    expect(waypointAdmits(withListener(listener), 'shop', {}, null)).toBe(false);
+    const mixed = {
+      metadata: { namespace: 'infra' },
+      jsonData: {
+        spec: {
+          listeners: [
+            { protocol: 'HBONE', port: 15008, allowedRoutes: { namespaces: { from: 'All' } } },
+            { protocol: 'HTTP', port: 15088 },
+          ],
+        },
+      },
+    };
+    expect(waypointAdmits(mixed, 'shop', {}, null)).toBeUndefined();
+  });
+});
+
+describe('istiodTrustDomainSupport', () => {
+  const running = [
+    {
+      jsonData: {
+        spec: {
+          replicas: 1,
+          template: { spec: { containers: [{ image: 'docker.io/istio/pilot:1.30.9' }] } },
+        },
+      },
+    },
+  ];
+
+  // The istiods in view may not be the ones serving the mesh.
+  it('is unknown unless the namespace istiod runs in is known', () => {
+    const known = { istiod: running, controlPlaneUnknown: false, istiodWhere: 'known' as const };
+    expect(istiodTrustDomainSupport(known)).not.toBe('unknown');
+    expect(istiodTrustDomainSupport({ ...known, istiodWhere: 'istio-system-hidden' })).toBe(
+      'unknown'
+    );
+    expect(istiodTrustDomainSupport({ ...known, controlPlaneUnknown: true })).toBe('unknown');
+  });
+});
+
+describe('waypointClassOf', () => {
+  const wp = { jsonData: { spec: { gatewayClassName: 'istio-waypoint' } } };
+
+  it("reads the waypoint's class, none where the class is missing, and not where unread", () => {
+    const annotations = { 'ambient.istio.io/waypoint-inbound-binding': 'PROXY' };
+    expect(
+      waypointClassOf(wp, [{ metadata: { name: 'istio-waypoint', annotations } }])
+    ).toMatchObject({ annotations });
+    expect(waypointClassOf(wp, [])).toEqual({});
+    expect(waypointClassOf(wp, null)).toBeNull();
+  });
+});
+
+// gatewayToWaypointTransform: the class's label, which the Gateway's overrides.
+describe('waypointHandles', () => {
+  const forWorkload = { labels: { 'istio.io/waypoint-for': 'workload' } };
+
+  it("takes the Gateway's label, else its class's, else service", () => {
+    expect(waypointHandles({ metadata: {} }, forWorkload)).toBe('workload');
+    expect(
+      waypointHandles({ metadata: { labels: { 'istio.io/waypoint-for': 'all' } } }, forWorkload)
+    ).toBe('all');
+    expect(waypointHandles({ metadata: {} }, {})).toBe('service');
+    expect(waypointHandles({ metadata: {} }, null)).toBeUndefined();
+  });
+});
+
+describe('a waypoint whose GatewayClass decides', () => {
+  const services = [
+    service('reviews', 'shop', {
+      'istio.io/use-waypoint': 'wp',
+      'istio.io/use-waypoint-namespace': 'infra',
+    }),
+  ];
+  const withListeners = (listeners: Record<string, unknown>[]) => ({
+    ...waypoint('wp', 'infra'),
+    jsonData: {
+      ...waypoint('wp', 'infra').jsonData,
+      spec: { gatewayClassName: 'istio-waypoint', listeners },
+    },
+  });
+  const all = { protocol: 'HBONE', port: 15008, allowedRoutes: { namespaces: { from: 'All' } } };
+
+  it('is not enforced where the class takes workload traffic only', () => {
+    const inputs = {
+      ...READY,
+      waypoints: [withListeners([all])],
+      services,
+      gatewayClasses: [
+        { metadata: { name: 'istio-waypoint', labels: { 'istio.io/waypoint-for': 'workload' } } },
+      ],
+    };
+    expect(resolveL7Coverage(policy(), inputs)).toMatchObject({ state: 'unenforced' });
+  });
+
+  // Unread, the class may set the traffic type or bind another listener.
+  it('names the unread classes where they could change the answer', () => {
+    const inputs = {
+      ...READY,
+      waypoints: [withListeners([all, { protocol: 'HTTP', port: 15088 }])],
+      services,
+    };
+    expect(resolveL7Coverage(policy(), inputs).state).toBe('covered');
+    const unread = resolveL7Coverage(policy(), { ...inputs, gatewayClasses: null });
+    expect(unread.state === 'unknown' && unread.reason).toBe(
+      'whether infra/wp allows Services from namespace shop is not known, as the GatewayClasses could not be read'
     );
   });
 });

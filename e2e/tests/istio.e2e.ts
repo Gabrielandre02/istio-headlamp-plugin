@@ -399,11 +399,13 @@ test("the waypoints page lists root policies on the waypoint's GatewayClass", as
 });
 
 /** Namespaces allowed in this cluster's settings, as Headlamp keeps them, set before the page loads. */
-const withAllowedNamespaces = (page: Page, namespaces: string[]) =>
+const withClusterSettings = (page: Page, settings: object) =>
   page.addInitScript(
     ([key, value]) => localStorage.setItem(key, value),
-    [`cluster_settings.${CLUSTER}`, JSON.stringify({ allowedNamespaces: namespaces })]
+    [`cluster_settings.${CLUSTER}`, JSON.stringify(settings)]
   );
+const withAllowedNamespaces = (page: Page, namespaces: string[]) =>
+  withClusterSettings(page, { allowedNamespaces: namespaces });
 
 // Headlamp then lists only those namespaces. With the root and its istiod
 // among them, nothing is missing, so the class policy stays attached.
@@ -413,24 +415,106 @@ test('the waypoints page keeps class policies when the root and its istiod are l
   await withAllowedNamespaces(page, ['shop', 'istio-system']);
   await go(page, '/istio/waypoints');
   const row = page.getByRole('row').filter({ hasText: 'shop/shop-waypoint' });
+  // The policy cell needs only the waypoint's namespace and the root; the
+  // enrolment cells need every namespace, so they say the settings limit them.
+  const policies = row.getByRole('cell').last();
   await expect(
-    row.getByText('istio-system/e2e-gatewayclass (DENY, via GatewayClass)')
+    policies.getByText('istio-system/e2e-gatewayclass (DENY, via GatewayClass)')
   ).toBeVisible();
-  await expect(row).not.toContainText('may be incomplete');
+  await expect(policies).not.toContainText('may be incomplete');
+  await expect(row.getByRole('cell').nth(2)).toContainText(
+    'may be incomplete — cluster settings limit the namespaces listed'
+  );
+});
+
+// The count is taken in istiod's namespace alone, not across the ones listed.
+test('the Overview names the namespace it counts istiod in under the settings', async ({
+  page,
+}) => {
+  await withAllowedNamespaces(page, ['shop', 'istio-system']);
+  await go(page, '/istio');
+  await expect(
+    page.getByText(
+      /^In istio-system: \d+ istiod deployments?.*; cluster settings limit the namespaces listed$/
+    )
+  ).toBeVisible();
 });
 
 // With istio-system left out, Headlamp drops it even from the lists that name
-// it, and they answer in full: istiod and ztunnel go unread, not missing.
-test('settings that hide istio-system leave the mesh unconfirmed, not absent', async ({ page }) => {
-  await withAllowedNamespaces(page, ['shop']);
-  await go(page, '/istio/waypoints');
-  await expect(page.getByText(/Cannot determine whether ambient mode is installed/)).toBeVisible();
-  await expect(page.getByText(/cluster settings leave out/)).toBeVisible();
-  await expect(page.getByText(/does not run ambient mode/)).toHaveCount(0);
+// it, and they answer in full: istiod and ztunnel go unread, not missing. A
+// label selector limits them as a list does; one that matches nothing leaves
+// Headlamp's helper with no namespace at all, as if nothing were limited.
+for (const [how, settings, listsShop] of [
+  ['a namespace list', { allowedNamespaces: ['shop'] }, true],
+  ['a label selector', { allowedNamespacesSelector: 'kubernetes.io/metadata.name=shop' }, true],
+  // Headlamp lists nothing then, and its helper returns no namespace, which
+  // read as no limit at all.
+  [
+    'a label selector that matches nothing',
+    { allowedNamespacesSelector: 'e2e-no-such=label' },
+    false,
+  ],
+] as const) {
+  test(`settings that hide istio-system by ${how} leave the mesh unconfirmed, not absent`, async ({
+    page,
+  }) => {
+    await withClusterSettings(page, settings);
+    await go(page, '/istio/waypoints');
+    await expect(
+      page.getByText(/Cannot determine whether ambient mode is installed/)
+    ).toBeVisible();
+    await expect(page.getByText(/cluster settings leave out/)).toBeVisible();
+    await expect(page.getByText(/does not run ambient mode/)).toHaveCount(0);
 
+    await go(page, '/istio');
+    await expect(page.getByText('No running istiod among the namespaces listed')).toBeVisible();
+    await expect(page.getByText(/No .*istiod.* Deployment found/)).toHaveCount(0);
+    // Headlamp did resolve the selector: what it picked is listed.
+    if (listsShop) {
+      await expect(page.getByRole('row').filter({ hasText: /^shop/ }).first()).toBeVisible();
+    }
+  });
+}
+
+// A policy opened by URL in a namespace the settings leave out: its Service
+// list is never sent, which is neither a missing target nor still loading.
+test('a policy whose Services the settings hide is undetermined, not dangling', async ({
+  page,
+}) => {
+  await withAllowedNamespaces(page, ['legacy', 'istio-system', 'kube-system']);
+  const chip = await enforcementChip(page, 'shop/reviews-read-only');
+  // The chip reads "cannot determine" while the mesh is still being read too,
+  // so wait for the verdict's own reason first.
+  await expect(
+    page.getByText(/the Services or Namespaces this policy targets could not be read/)
+  ).toBeVisible();
+  await expect(chip).toContainText('cannot determine');
+  await expect(chip).not.toContainText('target not found');
+});
+
+// The istio ConfigMap is in istio-system; with it left out, it was not read.
+test('Proxy Configs does not call a ConfigMap the settings hide missing', async ({ page }) => {
+  await withAllowedNamespaces(page, ['shop']);
+  await go(page, '/istio/proxyconfigs');
+  await expect(
+    page.getByText(/Unknown — cluster settings limit the namespaces listed.*istio ConfigMap/)
+  ).toBeVisible();
+  await expect(page.getByText(/No istio ConfigMap was found/)).toHaveCount(0);
+});
+
+// Headlamp fetches each named namespace in one Promise.all, so one that does
+// not exist fails the whole Namespace list: not readable, rather than empty.
+test('an allowed namespace that does not exist leaves enrolment unknown', async ({ page }) => {
+  await withAllowedNamespaces(page, ['shop', 'istio-system', 'e2e-no-such-namespace']);
   await go(page, '/istio');
-  await expect(page.getByText('No istiod in the namespaces cluster settings allow')).toBeVisible();
-  await expect(page.getByText(/No .*istiod.* Deployment found/)).toHaveCount(0);
+  await expect(
+    page
+      .getByText(
+        'Namespaces are not readable (the cluster settings name e2e-no-such-namespace, which does not exist), so enrolment is unknown'
+      )
+      .first()
+  ).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText(/None enrolled|No namespace is enrolled/)).toHaveCount(0);
 });
 
 test('a Service page shows the Istio config that applies to it', async ({ page }) => {

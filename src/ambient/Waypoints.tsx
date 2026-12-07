@@ -1,28 +1,33 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { Link, SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
-import { getAllowedNamespaces } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { Alert, Box, Chip, Typography } from '@mui/material';
 import { useMemo } from 'react';
 import { ChipList } from '../components/common/SpecSection';
 import { Mono, SpecTable } from '../components/detail/Table';
-import { isIncomplete, ListState, listState } from '../lib/access';
-import { hasRunningIstiod } from '../lib/controlPlaneParse';
+import { isIncomplete } from '../lib/access';
 import { useMeshStatus } from '../lib/detect';
 import { USE_WAYPOINT, WAYPOINT_FOR } from '../lib/labels';
 import { resolveWaypoint } from '../lib/mesh';
 import { useMeshConfig } from '../lib/meshConfig';
-import { namespacesScoped } from '../lib/overviewParse';
+import { waypointsEmptyText } from '../lib/overviewParse';
 import { meshRoot } from '../lib/policyScope';
 import {
+  LIMITED_BY_SETTINGS,
+  limitedOnlyBySettings,
+  ListCoverage,
+  listCoverage,
+  requestOf,
+} from '../lib/readScope';
+import { useCoveredList, useReadScope } from '../lib/useReadScope';
+import {
   policiesForWaypoint,
-  policyListReaches,
   RootContext,
   rootUnknownReason,
   WaypointPolicies,
   waypointRoot,
 } from '../lib/waypointPolicies';
 import { AuthorizationPolicy } from '../resources/security';
-import { DataPlaneUnknownReasons, WaypointSection, waypointsEmptyText } from './Overview';
+import { DataPlaneUnknownReasons, WaypointSection } from './Overview';
 
 /**
  * One coverage cell: what was found, and whether the list behind it was
@@ -30,22 +35,25 @@ import { DataPlaneUnknownReasons, WaypointSection, waypointsEmptyText } from './
  */
 function Coverage({
   items,
-  state,
-  why = 'not readable',
+  list,
   children,
 }: {
   items: unknown[];
-  state: ListState;
-  /** Why an incomplete list is incomplete. */
-  why?: string;
+  list: ListCoverage;
   /** Renders the items when there are any. */
   children: React.ReactNode;
 }) {
+  const { state } = list;
   const incomplete = isIncomplete(state);
+  const bySettings = limitedOnlyBySettings(list);
   if (items.length === 0) {
     return (
       <Typography component="span" variant="body2" color="text.disabled">
-        {state === 'loading' ? 'loading…' : incomplete ? `unknown — ${why}` : 'none'}
+        {state === 'loading'
+          ? 'loading…'
+          : incomplete
+          ? `unknown — ${bySettings ? LIMITED_BY_SETTINGS : 'not readable'}`
+          : 'none'}
       </Typography>
     );
   }
@@ -54,7 +62,7 @@ function Coverage({
       {children}
       {incomplete && (
         <Typography variant="caption" color="text.secondary">
-          may be incomplete — {why === 'not readable' ? 'some not readable' : why}
+          may be incomplete — {bySettings ? LIMITED_BY_SETTINGS : 'some not readable'}
         </Typography>
       )}
     </Box>
@@ -68,35 +76,22 @@ function Coverage({
  */
 function PolicyCoverage({
   found,
-  state,
-  reaches,
+  list,
   root,
 }: {
   found: WaypointPolicies<AuthorizationPolicy>;
-  state: ListState;
-  /** False when cluster settings keep the list from reading every namespace it needs. */
-  reaches: boolean;
+  /** The policy list as far as this waypoint needs it: its namespace and the mesh root. */
+  list: ListCoverage;
   /** Why the root is not known, when it is not. */
   root: string;
 }) {
   const { attached, unconfirmed } = found;
-  // A list that answered in full is still short when the settings left out
-  // the waypoint's namespace or the mesh root.
-  const limited = !reaches && state === 'complete';
-  if (attached.length === 0 && unconfirmed.length === 0 && state === 'complete' && !limited) {
+  if (attached.length === 0 && unconfirmed.length === 0 && list.state === 'complete') {
     return <Chip size="small" label="none" variant="outlined" />;
   }
   const name = (p: AuthorizationPolicy) => `${p.metadata.namespace}/${p.metadata.name}`;
   return (
-    <Coverage
-      items={[...attached, ...unconfirmed]}
-      state={limited ? 'partial' : state}
-      why={
-        limited
-          ? "cluster settings may leave out the waypoint's namespace or the mesh root"
-          : undefined
-      }
-    >
+    <Coverage items={[...attached, ...unconfirmed]} list={list}>
       {attached.map(({ policy, viaClass }) => (
         <Mono key={policy.metadata.uid}>
           {name(policy)} ({policy.action}
@@ -134,36 +129,36 @@ interface Coverage {
  */
 export function WaypointsPage() {
   const status = useMeshStatus();
-  const { waypoints, ambientEnabled, ztunnelUnknown, loading, gatewayListState } = status;
-  const nsQuery = K8s.ResourceClasses.Namespace.useList();
-  const svcQuery = K8s.ResourceClasses.Service.useList();
-  const apQuery = AuthorizationPolicy.useList();
-  const clusters = K8s.useSelectedClusters();
-  const [namespaces] = nsQuery;
-  const [services] = svcQuery;
+  const {
+    waypoints,
+    ambientEnabled,
+    ztunnelUnknown,
+    loading,
+    gatewayListState,
+    gatewayListBySettings,
+  } = status;
+  const ns = useCoveredList(K8s.ResourceClasses.Namespace);
+  const svc = useCoveredList(K8s.ResourceClasses.Service);
+  const { query: apQuery } = useCoveredList(AuthorizationPolicy);
+  const [namespaces] = ns.query;
+  const [services] = svc.query;
   const [policies] = apQuery;
   // A refused list comes back empty; reading that as "nothing enrolled" or "no
   // policies" is a claim the data does not support. Nor is one cluster's
   // answer while another selected cluster has yet to answer.
-  const states = {
-    namespaces: listState(nsQuery, clusters),
-    services: listState(svcQuery, clusters),
-    policies: listState(apQuery, clusters),
-  };
-  // With allowed namespaces set, Headlamp lists only those, so a policy or an
-  // istiod elsewhere is never read.
-  const scoped = namespacesScoped(nsQuery, clusters, getAllowedNamespaces);
+  // Nor is a list that cluster settings kept from namespaces it needs.
+  const { clusters, limitFor } = useReadScope();
+  const states = { namespaces: ns.list, services: svc.list };
   // A GatewayClass policy attaches only from the mesh root.
-  const configRoot = meshRoot(useMeshConfig());
+  const meshConfig = useMeshConfig();
+  const configRoot = meshRoot(meshConfig);
   const rootContext: RootContext = {
     clusters: clusters.length,
-    discoveryLimited: scoped && !hasRunningIstiod(status.istiod),
+    // The istiod lookup itself, not the Namespace list, says whether only the
+    // settings kept the root from being found.
+    where: meshConfig.where,
   };
   const root = waypointRoot(configRoot, rootContext);
-  const listed =
-    states.namespaces === 'complete'
-      ? (namespaces ?? []).map(n => ({ name: n.metadata.name, cluster: n.cluster }))
-      : null;
 
   const coverage = useMemo(() => {
     const map = new Map<string, Coverage>();
@@ -240,17 +235,20 @@ export function WaypointsPage() {
         },
         root
       ),
-      policiesReach: policyListReaches(
-        { namespace: w.metadata.namespace, cluster: w.cluster },
-        root,
-        scoped ? { listed } : null
+      // A policy on this waypoint sits in its namespace, or on its class in the root.
+      policyList: listCoverage(
+        apQuery,
+        requestOf(AuthorizationPolicy),
+        w.cluster ? [w.cluster] : clusters,
+        limitFor,
+        root.state === 'known' ? [w.metadata.namespace, root.namespace] : 'all-namespaces'
       ),
     };
   });
 
   // Only a waypoint whose enrolments could all be read can be called orphaned.
   const orphaned =
-    states.namespaces !== 'complete' || states.services !== 'complete'
+    states.namespaces.state !== 'complete' || states.services.state !== 'complete'
       ? []
       : rows.filter(r => r.coverage.services.length === 0 && r.coverage.namespaces.length === 0);
 
@@ -275,7 +273,11 @@ export function WaypointsPage() {
         </Box>
       )}
 
-      <WaypointSection waypoints={waypoints} state={gatewayListState} />
+      <WaypointSection
+        waypoints={waypoints}
+        state={gatewayListState}
+        bySettings={gatewayListBySettings}
+      />
 
       <SectionBox title="Coverage">
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
@@ -283,7 +285,7 @@ export function WaypointsPage() {
         </Typography>
         <SpecTable
           items={rows}
-          emptyText={waypointsEmptyText(gatewayListState)}
+          emptyText={waypointsEmptyText(gatewayListState, gatewayListBySettings)}
           columns={[
             {
               label: 'Waypoint',
@@ -306,7 +308,7 @@ export function WaypointsPage() {
             {
               label: 'Namespaces enrolled',
               render: r => (
-                <Coverage items={r.coverage.namespaces} state={states.namespaces}>
+                <Coverage items={r.coverage.namespaces} list={states.namespaces}>
                   <ChipList items={r.coverage.namespaces} />
                 </Coverage>
               ),
@@ -314,7 +316,7 @@ export function WaypointsPage() {
             {
               label: 'Services explicitly enrolled',
               render: r => (
-                <Coverage items={r.coverage.services} state={states.services}>
+                <Coverage items={r.coverage.services} list={states.services}>
                   <ChipList items={r.coverage.services.map(s => `${s.namespace}/${s.name}`)} />
                 </Coverage>
               ),
@@ -324,8 +326,7 @@ export function WaypointsPage() {
               render: r => (
                 <PolicyCoverage
                   found={r.policies}
-                  state={states.policies}
-                  reaches={r.policiesReach}
+                  list={r.policyList}
                   root={rootUnknownReason(configRoot, rootContext)}
                 />
               ),

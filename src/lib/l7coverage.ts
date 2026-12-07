@@ -1,12 +1,14 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
-import { listState } from './access';
-import { trustDomainConditionPaths, trustDomainSupport } from './analyze';
-import { dataPlaneUnknownReasonText, istiodVersions } from './controlPlaneParse';
+import { trustDomainConditionPaths } from './analyze';
+import { dataPlaneUnknownReasonText } from './controlPlaneParse';
 import { useMeshStatus } from './detect';
 import { useSidecarInjectors } from './injection';
-import { L7Subject, resolveL7Coverage } from './l7decision';
+import { istiodTrustDomainSupport, L7Subject, resolveL7Coverage } from './l7decision';
+import { NO_OBJECT } from './labels';
 import { useMeshConfig } from './meshConfig';
 import { labelSelector, NO_POD_SELECTOR } from './policyScope';
+import { namespaceListed } from './readScope';
+import { useCoveredList, useReadScope } from './useReadScope';
 
 export type { L7Coverage, L7Inputs, L7Subject } from './l7decision';
 export { resolveL7Coverage } from './l7decision';
@@ -26,16 +28,10 @@ export function useL7Coverage(policy: L7Subject) {
     gatewayUnknown,
     gatewayLoading,
     loading,
-    istiod,
     istiodListState,
   } = meshStatus;
-  const [namespaces, namespacesError] = K8s.ResourceClasses.Namespace.useList();
-  const {
-    rootNamespace,
-    rootVerified,
-    namespaceKnown,
-    loading: meshConfigLoading,
-  } = useMeshConfig();
+  const [namespaces, namespacesError] = useCoveredList(K8s.ResourceClasses.Namespace).query;
+  const { rootNamespace, rootVerified, where, loading: meshConfigLoading } = useMeshConfig();
   // Only a selector in the confirmed root crosses namespaces, so only then are
   // Pods read, and only the matching ones in the policy's own cluster. Hooks
   // cannot be skipped, so any other policy asks its own namespace for a label
@@ -44,12 +40,14 @@ export function useL7Coverage(policy: L7Subject) {
     rootVerified &&
     policy.metadata.namespace === rootNamespace &&
     policy.attachmentKind === 'selector';
-  const podQuery = K8s.ResourceClasses.Pod.useList({
-    ...(policy.cluster ? { cluster: policy.cluster } : {}),
+  const inCluster = policy.cluster ? { cluster: policy.cluster } : {};
+  const { query: podQuery, list: podList } = useCoveredList(K8s.ResourceClasses.Pod, {
+    ...inCluster,
     ...(rootSelector
       ? { labelSelector: labelSelector(policy.selectorLabels) }
       : { namespace: policy.metadata.namespace, labelSelector: NO_POD_SELECTOR }),
   });
+  const podState = podList.state;
   const [pods] = podQuery;
   // Accounts limited to their own namespaces cannot list them all, but can
   // usually read the policy's own, which is all a selector policy needs. It
@@ -64,14 +62,27 @@ export function useL7Coverage(policy: L7Subject) {
   const namespaceLoading =
     (namespaces === null && !namespacesError) ||
     (Boolean(namespacesError) && policyNs === null && !policyNsError);
-  const [services, servicesError] = K8s.ResourceClasses.Service.useList({
+  // A namespace the cluster settings leave out lists no Service, which would
+  // read as a targetRef to a Service that does not exist.
+  const { query: serviceQuery, list: serviceList } = useCoveredList(K8s.ResourceClasses.Service, {
+    ...inCluster,
     namespace: policy.metadata.namespace,
+  });
+  const [services] = serviceQuery;
+  // A GatewayClass may set the traffic a waypoint handles and bind its inbound
+  // traffic to another listener; only a Service target reaches a waypoint so.
+  const targetsServices = (policy.targetRefs ?? []).some(t => (t.kind ?? 'Service') === 'Service');
+  const { query: classQuery, list: classList } = useCoveredList(K8s.ResourceClasses.GatewayClass, {
+    ...inCluster,
+    ...(targetsServices ? {} : { fieldSelector: NO_OBJECT }),
   });
   // A selector policy is enforced by whichever data plane its namespace uses.
   const injectors = useSidecarInjectors();
+  const limit = useReadScope().limitFor(policy.cluster);
 
   return resolveL7Coverage(policy, {
-    trustDomainSupport: istiodTrustDomainSupport(istiod),
+    trustDomainSupport: istiodTrustDomainSupport(meshStatus),
+    gatewayClasses: classList.state === 'complete' ? classQuery.items : null,
     ambientEnabled,
     ambientUnknown: ztunnelUnknown,
     ambientUnknownReasons: dataPlaneUnknownReasonText(meshStatus),
@@ -82,32 +93,26 @@ export function useL7Coverage(policy: L7Subject) {
     loading:
       loading ||
       namespaceLoading ||
-      (services === null && !servicesError) ||
+      serviceList.state === 'loading' ||
+      classList.state === 'loading' ||
       injectors.loading ||
       meshConfigLoading ||
       // The istiod version decides only source.trustDomain, so only such a
       // policy waits for it; an empty list before it answers is no version.
       (istiodListState === 'loading' && trustDomainConditionPaths(policy.spec?.rules).length > 0) ||
-      (rootSelector && listState(podQuery) === 'loading'),
+      (rootSelector && podState === 'loading'),
     waypoints,
     gateways,
     gatewayUnknown,
     gatewayLoading,
+    namespaceListed: ns => namespaceListed(limit, ns),
     namespaces: namespaceList,
     pods: pods as any,
-    podsComplete: listState(podQuery) === 'complete',
-    services: servicesError ? null : services,
+    podsComplete: podState === 'complete',
+    services: serviceList.state === 'complete' ? services : null,
     injectors,
     rootNamespace,
     rootVerified,
-    controlPlaneNamespaceUnknown: !namespaceKnown,
+    istiodWhere: where,
   });
-}
-
-/**
- * Which proxies every running istiod hands trust domains to, from its image
- * tag (`istiodVersions`). A revision scaled to zero serves no proxy.
- */
-export function istiodTrustDomainSupport(istiod: Array<{ jsonData?: any }> | undefined) {
-  return trustDomainSupport(istiodVersions(istiod ?? []));
 }

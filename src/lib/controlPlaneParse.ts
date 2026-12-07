@@ -6,6 +6,7 @@
  */
 import type { ListState } from './access';
 import { ISTIO_SYSTEM_NAMESPACE, KUBE_SYSTEM_NAMESPACE, REVISION } from './labels';
+import { ISTIOD_LIMITED_BY_SETTINGS } from './readScope';
 
 const ISTIOD_APP = 'istiod';
 
@@ -123,6 +124,26 @@ export function controlPlaneNamespace(
   return namespaces[0];
 }
 
+/** The namespaces a running istiod was found in, none where every istiod is scaled to zero. */
+export function runningIstiodNamespaces(
+  istiods: (ReplicaCarrier & { metadata: { namespace?: string } })[]
+): string[] {
+  return istiodNamespaces(istiods.filter(isRunningIstiod));
+}
+
+/**
+ * The istiods the cluster-wide lookup found, with those read in istio-system
+ * that it did not: where that lookup fails, istio-system can still answer,
+ * and it takes precedence (`controlPlaneNamespace`).
+ */
+export function withIstioSystem<
+  T extends { cluster?: string; metadata: { name: string; namespace?: string } }
+>(found: readonly T[], inSystem: readonly T[]): T[] {
+  const key = (d: T) => `${d.cluster ?? ''}/${d.metadata.namespace}/${d.metadata.name}`;
+  const seen = new Set(found.map(key));
+  return [...found, ...inSystem.filter(d => !seen.has(key(d)))];
+}
+
 /**
  * The mesh config ConfigMap a revision's istiod reads: `istio` for the
  * default revision, `istio-<rev>` otherwise, as the istiod chart names it.
@@ -166,6 +187,20 @@ export function runningMeshConfigNames(
 }
 
 /**
+ * Whether a running istiod in `namespace` merges in another ConfigMap
+ * (`SHARED_MESH_CONFIG`), or may: then a mesh config with no `rootNamespace`
+ * can take it from there rather than from Istio's default.
+ */
+export function sharesMeshConfig(
+  istiods: (ReplicaCarrier & { metadata: { namespace?: string } })[],
+  namespace: string
+): boolean {
+  return istiods
+    .filter(d => d.metadata.namespace === namespace && isRunningIstiod(d))
+    .some(d => sharedMeshConfigsOf(d)?.length !== 0);
+}
+
+/**
  * The mesh config ConfigMaps that no running istiod in `namespace` reads:
  * those of revisions whose every istiod there is scaled to zero (`istio` for
  * the default revision, `istio-<rev>` otherwise), except one a running istiod
@@ -200,34 +235,68 @@ export function stoppedMeshConfigNames(
  * running istiod was found (`isRunningIstiod`), or the lookup answered
  * everywhere and found none. A lookup that failed, with a 403 or a 500 alike,
  * may have missed an istiod outside `istio-system`, and one scaled to zero
- * there does not show where the live control plane runs. Nor does a lookup
- * that cluster settings limited to some namespaces (`scoped`): it answers in
- * full without reading the others.
+ * there does not show where the live control plane runs. A lookup that
+ * cluster settings kept from some namespaces is `partial` (`useCoveredList`).
  */
 export function controlPlaneNamespaceKnown(
   runningIstiodFound: boolean,
-  lookup: ListState,
-  scoped = false
+  lookup: ListState
 ): boolean {
-  return runningIstiodFound || (lookup === 'complete' && !scoped);
+  return runningIstiodFound || lookup === 'complete';
 }
 
 /**
- * The namespaces of `namespaces` that cluster settings leave out in some
- * selected cluster. Headlamp drops them even from a list that names them
- * (`makeListRequests`), and the list still answers in full.
+ * How far the namespace istiod runs in, and so the mesh config and root read
+ * from it, is known:
+ * - `known`: a running istiod was found where `istio-system`, which takes
+ *   precedence (`controlPlaneNamespace`), was read too, or a managed control
+ *   plane serves the cluster.
+ * - `istio-system-hidden` / `istio-system-unread`: a running istiod was found,
+ *   but the cluster settings leave out `istio-system`, or it could not be
+ *   read, and another may run there.
+ * - `stopped`: the lookup read every namespace and found only istiods scaled
+ *   to zero, so no running istiod reads a mesh config here.
+ * - `not-in-istio-system`: the lookup failed somewhere, and istio-system was
+ *   read and runs no istiod.
+ * - `hidden`: only the cluster settings kept a running istiod from being found.
+ * - `not-found`: the lookup failed somewhere and found no running istiod.
+ * - `none`: the lookup read every namespace and found no istiod at all, as
+ *   where Istio is not installed or its control plane runs elsewhere (a
+ *   remote or external control plane).
  */
-export function hiddenBySettings(
-  namespaces: readonly string[],
-  clusters: readonly string[],
-  allowedFor: (cluster: string) => readonly string[]
-): string[] {
-  return namespaces.filter(ns =>
-    clusters.some(cluster => {
-      const allowed = allowedFor(cluster);
-      return allowed.length > 0 && !allowed.includes(ns);
-    })
-  );
+export type IstiodWhere =
+  | 'known'
+  | 'istio-system-hidden'
+  | 'istio-system-unread'
+  | 'stopped'
+  | 'not-in-istio-system'
+  | 'hidden'
+  | 'not-found'
+  | 'none';
+
+export function istiodWhere(found: {
+  istiodFound: boolean;
+  /** A managed control plane (GKE's ControlPlaneRevision) serves the cluster from outside it. */
+  managedFound: boolean;
+  runningIstiodFound: boolean;
+  lookup: ListState;
+  /** Only the cluster settings cut the lookup short (`limitedOnlyBySettings`). */
+  limitedBySettings: boolean;
+  /** Headlamp lists `istio-system` under the cluster settings. */
+  istioSystemListed: boolean;
+  /** The lookup did not fail in `istio-system`. */
+  istioSystemRead: boolean;
+}): IstiodWhere {
+  if (found.runningIstiodFound) {
+    if (!found.istioSystemListed) return 'istio-system-hidden';
+    return found.istioSystemRead ? 'known' : 'istio-system-unread';
+  }
+  if (found.lookup === 'complete') {
+    if (found.managedFound) return 'known';
+    return found.istiodFound ? 'stopped' : 'none';
+  }
+  if (found.limitedBySettings) return 'hidden';
+  return found.istioSystemListed && found.istioSystemRead ? 'not-in-istio-system' : 'not-found';
 }
 
 /**
@@ -272,9 +341,9 @@ export function dataPlaneResourceUnknown(
 export interface DataPlaneInputs {
   /** The cluster-wide istiod lookup that picks the control-plane namespace. */
   discovery: ListState;
-  /** Cluster settings limited that lookup to some namespaces. */
-  discoveryScoped?: boolean;
-  /** Namespaces to search that cluster settings leave out (`hiddenBySettings`). */
+  /** Only the cluster settings kept a running istiod from being found (`istiodWhere` is `hidden`). */
+  istiodHidden?: boolean;
+  /** Namespaces to search that cluster settings leave out (`hiddenNamespaces` in readScope.ts). */
   hiddenNamespaces?: string[];
   /**
    * A running istiod (`isRunningIstiod`) was found, by that lookup or in the
@@ -307,7 +376,7 @@ export interface DataPlaneStatus {
   /** Listing DaemonSets failed in at least one of the namespaces searched. */
   listFailed: boolean;
   /** The namespace was not found because cluster settings limited the lookup. */
-  namespaceScoped: boolean;
+  istiodHidden: boolean;
   /** Namespaces searched that cluster settings left out. */
   hiddenNamespaces: string[];
 }
@@ -319,11 +388,7 @@ export interface DataPlaneStatus {
  * namespaces answered. A DaemonSet that was found is found either way.
  */
 export function dataPlaneStatus(inputs: DataPlaneInputs): DataPlaneStatus {
-  const namespaceKnown = controlPlaneNamespaceKnown(
-    inputs.runningIstiodFound,
-    inputs.discovery,
-    inputs.discoveryScoped
-  );
+  const namespaceKnown = controlPlaneNamespaceKnown(inputs.runningIstiodFound, inputs.discovery);
   const hidden = inputs.hiddenNamespaces ?? [];
   // Until the lookup answers the fallback is being searched, and an empty
   // answer there would flash "unknown" before the real namespace is read.
@@ -340,8 +405,7 @@ export function dataPlaneStatus(inputs: DataPlaneInputs): DataPlaneStatus {
     cniUnknown: unknown(inputs.cniFound),
     namespaceUnconfirmed: !namespaceKnown,
     listFailed: dataPlaneResourceUnknown(inputs.daemonSetErrors, false),
-    namespaceScoped:
-      !namespaceKnown && Boolean(inputs.discoveryScoped) && inputs.discovery === 'complete',
+    istiodHidden: !namespaceKnown && Boolean(inputs.istiodHidden),
     hiddenNamespaces: hidden,
   };
 }
@@ -355,7 +419,7 @@ export interface DataPlaneGap {
   /** Those of them that refused the list. */
   dataPlaneForbiddenNamespaces: string[];
   /** The namespace istiod runs in was not found because cluster settings limited the lookup. */
-  dataPlaneNamespaceScoped?: boolean;
+  dataPlaneIstiodHidden?: boolean;
   /** Those of them that cluster settings leave out. */
   dataPlaneHiddenNamespaces?: string[];
 }
@@ -384,10 +448,10 @@ export function dataPlaneUnknownReasons(gap: DataPlaneGap): DataPlaneUnknownReas
   }
   if (gap.dataPlaneNamespaceUnconfirmed) {
     reasons.push({
-      text: gap.dataPlaneNamespaceScoped
-        ? 'no running istiod is in the namespaces cluster settings allow, so the namespace it runs in is not known'
+      text: gap.dataPlaneIstiodHidden
+        ? `the namespace istiod runs in is not known, as ${ISTIOD_LIMITED_BY_SETTINGS}`
         : 'the namespace istiod runs in could not be found (the cluster-wide Deployment list failed), so DaemonSets were looked for only in ',
-      namespaces: gap.dataPlaneNamespaceScoped ? [] : gap.dataPlaneNamespaces,
+      namespaces: gap.dataPlaneIstiodHidden ? [] : gap.dataPlaneNamespaces,
     });
   }
   const hidden = gap.dataPlaneHiddenNamespaces ?? [];
@@ -491,6 +555,10 @@ export interface ControlPlaneInputs {
   namespaceLoading: boolean;
   /** The cluster-wide istiod lookup found nothing and failed somewhere. */
   namespaceUnknown: boolean;
+  /** The namespace istiod runs in was found (`controlPlaneNamespaceKnown`). */
+  namespaceKnown: boolean;
+  /** One of the istiods found (`istiodFound`) runs. */
+  runningIstiodFound: boolean;
   /** The cluster-wide istiod lookup was refused with a 403. */
   namespaceDenied: boolean;
   deploymentsLoading: boolean;
@@ -524,8 +592,13 @@ export function controlPlaneStatus(inputs: ControlPlaneInputs): {
       inputs.namespaceLoading ||
       inputs.deploymentsLoading ||
       (!inputs.istiodFound && inputs.revisions === 'pending'),
+    // Only stopped istiods, where the lookup could not tell where istiod
+    // runs, say nothing of the live one, which may be in a namespace not read.
     unknown:
-      !inputs.istiodFound && !inputs.managedFound && (deploymentsFailed || revisionsForbidden),
+      !inputs.managedFound &&
+      (inputs.istiodFound
+        ? !inputs.runningIstiodFound && !inputs.namespaceKnown
+        : deploymentsFailed || revisionsForbidden),
     managedUnknown: revisionsForbidden && !deploymentsFailed,
     denied: inputs.namespaceDenied || deploymentErrors.some(error => error?.status === 403),
   };

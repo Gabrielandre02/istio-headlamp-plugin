@@ -17,7 +17,8 @@
  * the cluster. Other clusters may be listed in full, so the wording speaks of
  * the namespaces listed rather than of the allowed ones.
  */
-import { ListState } from './access';
+import { isIncomplete, ListState } from './access';
+import { LIMITED_BY_SETTINGS } from './readScope';
 
 export interface EnrolmentCounts {
   ambient: number;
@@ -37,31 +38,17 @@ export interface Coverage {
   state: ListState;
   pending?: boolean;
   scoped?: boolean;
+  /** Namespaces the cluster settings name that do not exist, which fail the list. */
+  missing?: string[];
 }
 
-/**
- * True when a cluster whose namespaces are shown was listed only for the
- * namespaces allowed in its settings. A manual list (`allowedFor`) says so in
- * any Headlamp; a label selector shows only in the result, which Headlamp
- * marks `skipWatch` when it builds the list from those namespaces instead of
- * listing the cluster.
- *
- * Only clusters that answered count: the limit of a cluster that failed says
- * nothing about the rows shown. Without `clusterResults`, every selected
- * cluster is taken as answered.
- */
-export function namespacesScoped(
-  query: unknown,
-  clusters: readonly string[],
-  allowedFor: (cluster: string) => readonly string[]
-): boolean {
-  const results = (
-    query as { clusterResults?: Record<string, { data?: { skipWatch?: boolean } }> | null }
-  )?.clusterResults;
-  const answered = results ? Object.keys(results) : clusters;
-  return answered.some(
-    cluster => allowedFor(cluster).length > 0 || results?.[cluster]?.data?.skipWatch === true
-  );
+/** Why Namespaces are not readable, when the cluster settings name ones that do not exist. */
+function missingNote(coverage: Coverage): string {
+  const missing = coverage.missing ?? [];
+  if (missing.length === 0) return '';
+  return ` (the cluster settings name ${missing.join(', ')}, which ${
+    missing.length === 1 ? 'does' : 'do'
+  } not exist)`;
 }
 
 /** True when every namespace of every selected cluster was read. */
@@ -98,10 +85,10 @@ export function dataPlaneModeUnconfirmed(
 function readFrom(coverage: Coverage): string | undefined {
   if (coverage.state === 'partial') {
     return coverage.scoped
-      ? 'in the listed namespaces of the readable clusters'
+      ? 'in the namespaces listed in the readable clusters'
       : 'in the readable clusters';
   }
-  return coverage.scoped ? 'in the listed namespaces' : undefined;
+  return coverage.scoped ? 'in the namespaces listed' : undefined;
 }
 
 /**
@@ -111,7 +98,7 @@ function readFrom(coverage: Coverage): string | undefined {
 export function describeEnrolment(counts: EnrolmentCounts, coverage: Coverage): string {
   if (coverage.state === 'loading') return 'Checking namespaces';
   if (coverage.state === 'unreadable') {
-    return 'Namespaces are not readable, so enrolment is unknown';
+    return `Namespaces are not readable${missingNote(coverage)}, so enrolment is unknown`;
   }
   const { ambient, sidecar } = counts;
   const parts = [
@@ -137,11 +124,29 @@ export function showEnrolmentCounts(coverage: Coverage): boolean {
 /** Why a partial list is short: failed clusters, and pending ones if any. */
 function partialReason(kind: string, coverage: Coverage): string {
   return coverage.pending
-    ? `${kind} are not readable in some clusters and still loading in others`
-    : `${kind} in some clusters are not readable`;
+    ? `${kind} are not readable in some clusters${missingNote(
+        coverage
+      )} and still loading in others`
+    : `${kind} in some clusters are not readable${missingNote(coverage)}`;
 }
 
-const SETTINGS_LIMIT = 'cluster settings limit which namespaces are listed';
+const SETTINGS_LIMIT = LIMITED_BY_SETTINGS;
+
+/**
+ * The istiod card's count. It is taken in the control-plane namespace alone,
+ * so it names that namespace where istiod runs elsewhere too (`elsewhere`),
+ * or where the settings may hide such a namespace.
+ */
+export function istiodCountText(
+  summary: string,
+  namespace: string,
+  limited: boolean,
+  elsewhere: readonly string[] = []
+): string {
+  if (!limited && elsewhere.length === 0) return summary;
+  const also = elsewhere.length > 0 ? `; istiod also runs in ${elsewhere.join(', ')}` : '';
+  return `In ${namespace}: ${summary}${also}${limited ? `; ${SETTINGS_LIMIT}` : ''}`;
+}
 
 /**
  * A line above the table when the rows or counts are not everything, else
@@ -155,7 +160,7 @@ export function enrolmentNote(coverage: Coverage, listed: number): string | unde
     return `${partialReason('Namespaces', coverage)}${limits}, so these counts are not totals.`;
   }
   if (state === 'complete' && scoped) {
-    return 'Cluster settings limit which namespaces are listed, so these counts are not totals.';
+    return `Cluster settings limit the namespaces listed, so these counts are not totals.`;
   }
   if (state === 'loading' && listed > 0) {
     return 'Namespaces in some clusters are still loading, so more may be listed.';
@@ -168,9 +173,11 @@ export function enrolmentEmptyText(coverage: Coverage): string {
   const { state, scoped } = coverage;
   if (state === 'loading') return 'Loading namespaces…';
   if (state === 'unreadable') {
-    return 'Unknown — Namespaces are not readable, so enrolled namespaces cannot be listed.';
+    return `Unknown — Namespaces are not readable${missingNote(
+      coverage
+    )}, so enrolled namespaces cannot be listed.`;
   }
-  const which = scoped ? 'listed namespace' : 'namespace';
+  const which = scoped ? 'namespace listed' : 'namespace';
   if (state === 'partial') return `No ${which} in the readable clusters is labelled for Istio.`;
   return `No ${which} is labelled for Istio.`;
 }
@@ -202,4 +209,43 @@ export function crdEmptyText(coverage: Coverage): string {
       : 'No Istio CRDs found in the readable clusters.';
   }
   return 'No Istio CRDs found.';
+}
+
+export const WAYPOINTS_UNREADABLE =
+  'Unknown — Gateways are not readable, so waypoints cannot be listed.';
+
+/** What an empty waypoint list means, given how far the Gateway list got. */
+export function waypointsEmptyText(state: ListState, bySettings = false): string {
+  if (state === 'loading') return 'Loading waypoints…';
+  if (isIncomplete(state)) {
+    return bySettings ? `Unknown — ${LIMITED_BY_SETTINGS}.` : WAYPOINTS_UNREADABLE;
+  }
+  // No claim about what is enforced: sidecars enforce L7 policy with no
+  // waypoint at all.
+  return 'No waypoints deployed.';
+}
+
+/**
+ * The Waypoints section title. A count is a total only once every scope
+ * answered; before, it is what has been listed so far.
+ */
+export function waypointsTitle(count: number, state: ListState, bySettings: boolean): string {
+  if (state === 'complete') return `Waypoints (${count})`;
+  if (count === 0) return 'Waypoints';
+  if (state === 'loading') return `Waypoints (${count} so far)`;
+  return `Waypoints (${count} ${bySettings ? 'listed' : 'readable'})`;
+}
+
+/** The line under the Waypoints title when rows show but more may exist, else undefined. */
+export function waypointsNote(
+  count: number,
+  state: ListState,
+  bySettings: boolean
+): string | undefined {
+  if (state === 'complete' || count === 0) return undefined;
+  if (state === 'loading')
+    return 'Some Gateways are still loading, so more waypoints may be listed.';
+  return bySettings
+    ? 'Cluster settings limit the namespaces listed, so more waypoints may exist.'
+    : 'Some Gateways are not readable, so more waypoints may exist.';
 }

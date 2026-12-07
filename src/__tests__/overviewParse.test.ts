@@ -9,8 +9,12 @@ import {
   describeEnrolment,
   enrolmentEmptyText,
   enrolmentNote,
-  namespacesScoped,
+  istiodCountText,
   showEnrolmentCounts,
+  WAYPOINTS_UNREADABLE,
+  waypointsEmptyText,
+  waypointsNote,
+  waypointsTitle,
 } from '../lib/overviewParse';
 
 const none = { ambient: 0, sidecar: 0 };
@@ -181,45 +185,17 @@ describe('Installed Istio APIs section', () => {
   });
 });
 
-describe('a Namespace list scoped to allowed namespaces', () => {
-  const noLimit = () => [];
-  const result = (skipWatch?: boolean) => ({
-    clusterResults: { a: { data: { skipWatch } } },
-  });
-
-  it('is scoped when a cluster that answered lists allowed namespaces', () => {
-    expect(namespacesScoped(result(), ['a', 'b'], c => (c === 'a' ? ['shop'] : []))).toBe(true);
-  });
-
-  // b failed, so its limit says nothing about a's full list.
-  it('ignores the allowed namespaces of a cluster that did not answer', () => {
-    expect(namespacesScoped(result(), ['a', 'b'], c => (c === 'b' ? ['shop'] : []))).toBe(false);
-  });
-
-  it('takes every selected cluster when the result has no clusterResults', () => {
-    expect(namespacesScoped({}, ['a', 'b'], c => (c === 'b' ? ['shop'] : []))).toBe(true);
-  });
-
-  // A label selector in the settings shows only on the list Headlamp built.
-  it('is scoped when Headlamp built the list from allowed namespaces', () => {
-    expect(namespacesScoped(result(true), ['a'], noLimit)).toBe(true);
-  });
-
-  it('is not scoped for a plain cluster-wide list', () => {
-    expect(namespacesScoped(result(), ['a'], noLimit)).toBe(false);
-    expect(namespacesScoped(undefined, ['a'], noLimit)).toBe(false);
-  });
-
+describe('counts from a Namespace list scoped to allowed namespaces', () => {
   // a allows only shop, b lists every namespace: the counts hold both, so
   // the wording speaks of the namespaces listed, not of the allowed ones.
   it('scopes the counts and empty text to the namespaces listed', () => {
-    expect(describeEnrolment(mixed, scoped)).toBe('2 ambient, 1 sidecar in the listed namespaces');
-    expect(describeEnrolment(none, scoped)).toBe('None enrolled in the listed namespaces');
+    expect(describeEnrolment(mixed, scoped)).toBe('2 ambient, 1 sidecar in the namespaces listed');
+    expect(describeEnrolment(none, scoped)).toBe('None enrolled in the namespaces listed');
     expect(showEnrolmentCounts(scoped)).toBe(true);
     expect(enrolmentNote(scoped, 0)).toBe(
-      'Cluster settings limit which namespaces are listed, so these counts are not totals.'
+      'Cluster settings limit the namespaces listed, so these counts are not totals.'
     );
-    expect(enrolmentEmptyText(scoped)).toBe('No listed namespace is labelled for Istio.');
+    expect(enrolmentEmptyText(scoped)).toBe('No namespace listed is labelled for Istio.');
   });
 
   it('does not claim ambient only from a scoped list', () => {
@@ -231,16 +207,16 @@ describe('a Namespace list scoped to allowed namespaces', () => {
   // The readable clusters were listed only for their allowed namespaces too.
   it('names both limits when some clusters are unreadable and the rest scoped', () => {
     expect(describeEnrolment(mixed, partialScoped)).toBe(
-      '2 ambient, 1 sidecar in the listed namespaces of the readable clusters; others are not readable'
+      '2 ambient, 1 sidecar in the namespaces listed in the readable clusters; others are not readable'
     );
     expect(describeEnrolment(none, partialScoped)).toBe(
-      'None enrolled in the listed namespaces of the readable clusters; others are not readable'
+      'None enrolled in the namespaces listed in the readable clusters; others are not readable'
     );
     expect(enrolmentNote(partialScoped, 0)).toBe(
-      'Namespaces in some clusters are not readable, and cluster settings limit which namespaces are listed, so these counts are not totals.'
+      'Namespaces in some clusters are not readable, and cluster settings limit the namespaces listed, so these counts are not totals.'
     );
     expect(enrolmentEmptyText(partialScoped)).toBe(
-      'No listed namespace in the readable clusters is labelled for Istio.'
+      'No namespace listed in the readable clusters is labelled for Istio.'
     );
     expect(showEnrolmentCounts(partialScoped)).toBe(true);
     expect(dataPlaneMode(true, ambientOnly, partialScoped)).toBe('Ambient (sidecars unconfirmed)');
@@ -248,12 +224,70 @@ describe('a Namespace list scoped to allowed namespaces', () => {
 
   it('names all three when clusters failed, others are loading and some are scoped', () => {
     expect(enrolmentNote({ state: 'partial', pending: true, scoped: true }, 1)).toBe(
-      'Namespaces are not readable in some clusters and still loading in others, and cluster settings limit which namespaces are listed, so these counts are not totals.'
+      'Namespaces are not readable in some clusters and still loading in others, and cluster settings limit the namespaces listed, so these counts are not totals.'
     );
   });
 
   it('keeps loading and refused lists as they are', () => {
     expect(describeEnrolment(none, { state: 'loading', scoped: true })).toBe('Checking namespaces');
     expect(enrolmentEmptyText({ state: 'unreadable', scoped: true })).toMatch(/^Unknown/);
+  });
+});
+
+describe('waypointsEmptyText', () => {
+  it('waits, says nothing is deployed, or that the list is short', () => {
+    expect(waypointsEmptyText('loading')).toBe('Loading waypoints…');
+    expect(waypointsEmptyText('complete')).toBe('No waypoints deployed.');
+    expect(waypointsEmptyText('unreadable')).toBe(WAYPOINTS_UNREADABLE);
+  });
+
+  // Only the settings cut it short: say so, not that Gateways are unreadable.
+  it('names the cluster settings when only they cut the list short', () => {
+    expect(waypointsEmptyText('partial', true)).toBe(
+      'Unknown — cluster settings limit the namespaces listed.'
+    );
+    expect(waypointsEmptyText('partial')).toBe(WAYPOINTS_UNREADABLE);
+  });
+});
+
+describe('istiodCountText', () => {
+  // The count covers the control-plane namespace, not every namespace listed.
+  it('names the namespace counted when the settings may hide other istiods', () => {
+    expect(istiodCountText('2 istiod deployments, 1 scaled to zero', 'istio-system', true)).toBe(
+      'In istio-system: 2 istiod deployments, 1 scaled to zero; cluster settings limit the namespaces listed'
+    );
+    expect(istiodCountText('1 istiod deployment', 'istio-system', false)).toBe(
+      '1 istiod deployment'
+    );
+    // Not counted here: a canary control plane in another namespace.
+    expect(istiodCountText('1 istiod deployment', 'istio-system', false, ['istio-canary'])).toBe(
+      'In istio-system: 1 istiod deployment; istiod also runs in istio-canary'
+    );
+  });
+});
+
+// allowedNamespaceListQuery fails the whole list when one named namespace is gone.
+describe('a Namespace list a missing name failed', () => {
+  it('names the namespaces the settings name that do not exist', () => {
+    const missing: Coverage = { state: 'unreadable', missing: ['gone'] };
+    expect(describeEnrolment({ ambient: 0, sidecar: 0 }, missing)).toBe(
+      'Namespaces are not readable (the cluster settings name gone, which does not exist), so enrolment is unknown'
+    );
+    expect(enrolmentEmptyText({ ...missing, missing: ['gone', 'typo'] })).toBe(
+      'Unknown — Namespaces are not readable (the cluster settings name gone, typo, which do not exist), so enrolled namespaces cannot be listed.'
+    );
+  });
+});
+
+describe('waypointsTitle', () => {
+  // One namespace answered with a waypoint while another is still loading.
+  it('does not give a count as a total before every scope answered', () => {
+    expect(waypointsTitle(1, 'complete', false)).toBe('Waypoints (1)');
+    expect(waypointsTitle(1, 'loading', false)).toBe('Waypoints (1 so far)');
+    expect(waypointsNote(1, 'loading', false)).toBe(
+      'Some Gateways are still loading, so more waypoints may be listed.'
+    );
+    expect(waypointsTitle(1, 'partial', true)).toBe('Waypoints (1 listed)');
+    expect(waypointsNote(1, 'complete', false)).toBeUndefined();
   });
 });

@@ -1,4 +1,5 @@
 import { ListState } from './access';
+import { LIMITED_BY_SETTINGS } from './readScope';
 
 /**
  * PeerAuthentication scope and effective mTLS, decided from the policies and
@@ -166,4 +167,15 @@ export function effectiveMtls<P extends Mtls>(
       : { source: 'unknown', unreadable: 'root' };
   }
   return { source: 'default', via: namespaceWide, mesh: meshWide };
+}
+
+/**
+ * Why the other PeerAuthentications in a policy's namespace are not read,
+ * when that leaves its precedence unconfirmed: the cluster settings alone
+ * (`limitedOnlyBySettings`), or a failure.
+ */
+export function siblingsUnreadWhy(bySettings: boolean): string {
+  return bySettings
+    ? `${LIMITED_BY_SETTINGS}, so the other PeerAuthentications here are not read`
+    : 'the other PeerAuthentications here could not be read';
 }

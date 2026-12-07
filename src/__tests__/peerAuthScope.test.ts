@@ -4,6 +4,7 @@ import {
   namespaceWidePolicies,
   peerAuthenticationScope,
   peerAuthPrecedence,
+  siblingsUnreadWhy,
 } from '../lib/peerAuthScope';
 
 const pa = (namespace: string, selectorLabels?: Record<string, string>) => ({
@@ -297,5 +298,14 @@ describe('namespaceWidePolicies order', () => {
         ['z', 'y', 'x']
       );
     }
+  });
+});
+
+describe('siblingsUnreadWhy', () => {
+  it('names the settings only when they alone kept the other policies out', () => {
+    expect(siblingsUnreadWhy(true)).toBe(
+      'cluster settings limit the namespaces listed, so the other PeerAuthentications here are not read'
+    );
+    expect(siblingsUnreadWhy(false)).toBe('the other PeerAuthentications here could not be read');
   });
 });

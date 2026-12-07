@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   backendFailures,
+  backendListOf,
   failedClusters,
   injectionCheck,
   injectorServiceNamespaces,
@@ -695,5 +696,28 @@ describe('selectorText', () => {
         ],
       })
     ).toBe('a in (1), b notin (2,3), c, !d');
+  });
+});
+
+describe('backendListOf', () => {
+  const answered = { items: [], clusterResults: { a: {} } };
+  const done = { state: 'complete', notRequested: [] as string[] };
+
+  it('waits while the list loads', () => {
+    expect(backendListOf(answered, { state: 'loading', notRequested: [] }, [])).toBeNull();
+  });
+
+  // A hidden namespace's injector must read unreadable, not "no Service".
+  it('reports the namespaces the settings leave out as failed', () => {
+    expect(backendListOf(answered, done, [{ namespace: 'istio-system' }])).toMatchObject({
+      failures: [{ namespace: 'istio-system' }],
+      answeredClusters: ['a'],
+    });
+  });
+
+  it('counts a cluster Headlamp sent no list to as answered', () => {
+    expect(backendListOf(answered, { ...done, notRequested: ['b'] }, [])).toMatchObject({
+      answeredClusters: ['a', 'b'],
+    });
   });
 });

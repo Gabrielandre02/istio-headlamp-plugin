@@ -2,7 +2,6 @@ import { Icon } from '@iconify/react';
 import { Link, SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Box, Chip, IconButton, InputAdornment, TextField, Typography } from '@mui/material';
 import { ReactNode, useState } from 'react';
-import { listState } from '../../lib/access';
 import {
   attachmentKind,
   ignoredTrustDomainEffects,
@@ -22,13 +21,20 @@ import {
   tokenLocations,
   upstreamOutputs,
 } from '../../lib/jwtRule';
-import { istiodTrustDomainSupport, useL7Coverage } from '../../lib/l7coverage';
+import { useL7Coverage } from '../../lib/l7coverage';
+import { istiodTrustDomainSupport } from '../../lib/l7decision';
 import { DRY_RUN_ANNOTATION, isDryRun } from '../../lib/l7decision';
 import { ambientPodsNote, enforcementLabel, sidecarSummary } from '../../lib/l7label';
 import { WAYPOINT_FOR } from '../../lib/labels';
 import { useMeshConfig } from '../../lib/meshConfig';
-import { peerAuthenticationScope, peerAuthPrecedence } from '../../lib/peerAuthScope';
+import {
+  peerAuthenticationScope,
+  peerAuthPrecedence,
+  siblingsUnreadWhy,
+} from '../../lib/peerAuthScope';
 import { appliesToScope, knownRoot, MeshRoot, meshRoot } from '../../lib/policyScope';
+import { limitedOnlyBySettings } from '../../lib/readScope';
+import { useCoveredList } from '../../lib/useReadScope';
 import {
   AuthorizationPolicy,
   AuthorizationPolicySpec,
@@ -73,7 +79,8 @@ export function authorizationPolicySections(ap: AuthorizationPolicy): ReactNode[
  * while istiod is still being read: an empty list then is no unreadable version.
  */
 function TrustDomainCheck({ policy }: { policy: AuthorizationPolicy }) {
-  const { istiod, controlPlaneLoading, istiodListState } = useMeshStatus();
+  const meshStatus = useMeshStatus();
+  const { istiod, controlPlaneLoading, istiodListState } = meshStatus;
   const action = policy.action;
   const rules = policy.spec.rules;
   if (
@@ -86,7 +93,7 @@ function TrustDomainCheck({ policy }: { policy: AuthorizationPolicy }) {
   ) {
     return null;
   }
-  const support = istiodTrustDomainSupport(istiod);
+  const support = istiodTrustDomainSupport(meshStatus);
   const version = istiodVersion(istiod);
   const fixed = 'istiod 1.30.9, 1.31.5 and 1.32.1';
   const list = (indexes: number[]) => indexes.map(i => `rules[${i}]`).join(', ');
@@ -132,8 +139,8 @@ function TrustDomainCheck({ policy }: { policy: AuthorizationPolicy }) {
           In ambient mode, ztunnel enforces trust domains only with {fixed} or later
           (GHSA-2crx-44xc-8wq7); before, it ignores <Mono>trustDomains</Mono> and{' '}
           <Mono>notTrustDomains</Mono> and treats <Mono>source.trustDomain</Mono> as HTTP. Sidecars
-          and waypoints read them only from istiod 1.30.2 and 1.31.0. The istiod version could not
-          be read, or the istiods in this cluster differ.
+          and waypoints read them only from istiod 1.30.2 and 1.31.0. The version of the istiod that
+          serves the mesh could not be read, or the istiods in this cluster differ.
         </Typography>
       </ConfigWarning>
     );
@@ -337,6 +344,14 @@ function L7Check({ policy }: { policy: AuthorizationPolicy }) {
               <Mono>{coverage.incompatibleWaypoints.join(', ')}</Mono>{' '}
               {coverage.incompatibleWaypoints.length === 1 ? 'handles' : 'handle'} workload traffic
               only (<Mono>{WAYPOINT_FOR}</Mono> is not <Mono>service</Mono> or <Mono>all</Mono>).
+            </>
+          )}
+          {!!coverage.refusingWaypoints?.length && (
+            <>
+              {' '}
+              <Mono>{coverage.refusingWaypoints.join(', ')}</Mono>{' '}
+              {coverage.refusingWaypoints.length === 1 ? 'does' : 'do'} not admit Services from this
+              namespace: <Mono>allowedRoutes</Mono> leave it out.
             </>
           )}{' '}
           The policy is not enforced for those targets
@@ -677,11 +692,14 @@ export function peerAuthenticationAppliesToNote(pa: PeerAuthentication): ReactNo
  * The siblings are read from this policy's own cluster.
  */
 function usePeerAuthPrecedence(policy: PeerAuthentication) {
-  const query = PeerAuthentication.useList({
+  const { query, list } = useCoveredList(PeerAuthentication, {
     namespace: policy.metadata.namespace,
     ...(policy.cluster ? { cluster: policy.cluster } : {}),
   });
-  return peerAuthPrecedence(policy, { items: query.items, state: listState(query) });
+  return {
+    ...peerAuthPrecedence(policy, { items: query.items, state: list.state }),
+    siblingsUnread: siblingsUnreadWhy(limitedOnlyBySettings(list)),
+  };
 }
 
 function PeerAuthAppliesNote({ policy }: { policy: PeerAuthentication }) {
@@ -696,8 +714,7 @@ function PeerAuthAppliesNote({ policy }: { policy: PeerAuthentication }) {
   if (precedence.state === 'unconfirmed') {
     return (
       <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-        Whether Istio uses this policy is unconfirmed: the other PeerAuthentications here could not
-        be read.
+        Whether Istio uses this policy is unconfirmed: {precedence.siblingsUnread}.
       </Typography>
     );
   }
@@ -748,8 +765,7 @@ function PeerAuthModeNotices({ policy }: { policy: PeerAuthentication }) {
       )}
       {conditional && (
         <ConfigWarning severity="info" title="Precedence unconfirmed">
-          The other PeerAuthentications in this namespace could not be read, so whether Istio uses
-          this one, the oldest, is not known.
+          Whether Istio uses this one is not known: {precedence.siblingsUnread}.
         </ConfigWarning>
       )}
       {policy.mtlsMode === 'PERMISSIVE' && (

@@ -1,16 +1,16 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
-import { getAllowedNamespaces, KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { useMemo } from 'react';
-import { clustersPending, ListState, listState } from './access';
+import { ListState } from './access';
 import {
+  ControlPlaneRevision,
   controlPlaneStatus,
   crdState,
   dataPlaneNamespaces,
   dataPlaneStatus,
   forbiddenDataPlaneNamespaces,
   hasRunningIstiod,
-  hiddenBySettings,
   isIstiod,
+  IstiodWhere,
   ManagedControlPlane,
   managedControlPlanes,
   managedLookup,
@@ -18,20 +18,14 @@ import {
 } from './controlPlane';
 import { isIstioCrdGroup } from './detectParse';
 import { ISTIO_SYSTEM_NAMESPACE, WAYPOINT_GATEWAY_CLASS } from './labels';
-import { useMeshConfig } from './meshConfig';
+import { hiddenNamespaces, limitedOnlyBySettings } from './readScope';
+import { useCoveredList, useReadScope } from './useReadScope';
 
 const CRD = K8s.ResourceClasses.CustomResourceDefinition;
 const Deployment = K8s.ResourceClasses.Deployment;
 const DaemonSet = K8s.ResourceClasses.DaemonSet;
 const GatewayClass = K8s.ResourceClasses.Gateway;
 
-/** GKE's managed Cloud Service Mesh control plane, one per release channel. */
-class ControlPlaneRevision extends KubeObject<any> {
-  static kind = 'ControlPlaneRevision';
-  static apiName = 'controlplanerevisions';
-  static apiVersion = ['mesh.cloud.google.com/v1beta1', 'mesh.cloud.google.com/v1alpha1'];
-  static isNamespaced = true;
-}
 const REVISION_CRD = `${ControlPlaneRevision.apiName}.mesh.cloud.google.com`;
 const NO_REVISIONS: ControlPlaneRevision[] = [];
 
@@ -62,11 +56,11 @@ export function useIstioCrds(): {
   /** Some selected cluster has not answered yet; with `partial`, besides those that failed. */
   pending: boolean;
 } {
-  const query = CRD.useList();
+  const {
+    query,
+    list: { state, pending },
+  } = useCoveredList(CRD);
   const [items] = query;
-  const clusters = K8s.useSelectedClusters();
-  const state = listState(query, clusters);
-  const pending = clustersPending(query, clusters);
 
   const crds = useMemo(() => {
     const map = new Map<string, IstioCrdInfo>();
@@ -123,6 +117,8 @@ export interface MeshStatus {
    * answered for some scopes but not others is `partial`.
    */
   gatewayListState: ListState;
+  /** Only the cluster settings cut the Gateway list short. */
+  gatewayListBySettings: boolean;
   /** Whether the control plane is still being checked. */
   controlPlaneLoading: boolean;
   /**
@@ -139,8 +135,18 @@ export interface MeshStatus {
   controlPlaneUnknown: boolean;
   /** A Deployment lookup was refused with a 403, rather than only failing. */
   controlPlaneDenied: boolean;
-  /** Cluster settings limited the istiod lookup to some namespaces, and it found none. */
-  controlPlaneScoped: boolean;
+  /**
+   * Only the cluster settings kept a running istiod from being found; an
+   * istiod listed is then scaled to zero and says nothing of the one serving
+   * the mesh, so the control plane is unknown.
+   */
+  istiodHidden: boolean;
+  /** Cluster settings limited the istiod lookup, so `istiod` holds only the listed ones. */
+  istiodListLimited: boolean;
+  /** How far the namespace istiod runs in is known (`istiodWhere`). */
+  istiodWhere: IstiodWhere;
+  /** Other namespaces a running istiod was found in. */
+  istiodElsewhere: string[];
   /** The Deployments were readable; only ControlPlaneRevision access was denied. */
   managedUnknown: boolean;
   /** Namespaces where a namespaced control-plane query was forbidden. */
@@ -164,7 +170,7 @@ export interface MeshStatus {
   /** Namespaces where this account could not list DaemonSets. */
   dataPlaneForbiddenNamespaces: string[];
   /** The control-plane namespace was not found because cluster settings limited the lookup. */
-  dataPlaneNamespaceScoped: boolean;
+  dataPlaneIstiodHidden: boolean;
   /** Of `dataPlaneNamespaces`, those that cluster settings leave out. */
   dataPlaneHiddenNamespaces: string[];
   /** Whether DaemonSet queries, or the namespace they need, are still pending. */
@@ -181,7 +187,7 @@ export interface MeshStatus {
  */
 export function useMeshStatus(): MeshStatus {
   const controlPlane = useControlPlaneNamespace();
-  const clusters = K8s.useSelectedClusters();
+  const readScope = useReadScope();
   // Keyed by value: the list is rebuilt whenever the lookup refreshes.
   const istiodNamespacesKey = controlPlane.istiodNamespaces.join(',');
   const dataPlane = useMemo(
@@ -192,34 +198,42 @@ export function useMeshStatus(): MeshStatus {
       ),
     [controlPlane.namespace, istiodNamespacesKey]
   );
-  const deploymentQuery = Deployment.useList({ namespace: controlPlane.namespace });
+  const { query: deploymentQuery, list: istiodList } = useCoveredList(Deployment, {
+    namespace: controlPlane.namespace,
+  });
   const [deployments] = deploymentQuery;
   const deploymentErrors = deploymentQuery.errors;
   // One namespace of the three can be forbidden while the others answer. The
   // tuple's error then holds only the first failure; `errors` names each
   // namespace that failed.
-  const daemonSetQuery = DaemonSet.useList({ namespace: dataPlane });
+  const { query: daemonSetQuery, list: daemonSetList } = useCoveredList(DaemonSet, {
+    namespace: dataPlane,
+  });
   const [daemonSets] = daemonSetQuery;
   const daemonSetErrors = daemonSetQuery.errors;
-  const revisionQuery = ControlPlaneRevision.useList({ namespace: ISTIO_SYSTEM_NAMESPACE });
+  const { query: revisionQuery, list: revisionList } = useCoveredList(ControlPlaneRevision, {
+    namespace: ISTIO_SYSTEM_NAMESPACE,
+  });
   // A failed probe hands back a new empty array on every render, which would
   // defeat the memo below on every cluster that is not GKE.
   const revisions = revisionQuery.items?.length ? revisionQuery.items : NO_REVISIONS;
   // Shares react-query's cache with useIstioCrds.
-  const [crds, crdError] = CRD.useList();
+  const [crds, crdError] = useCoveredList(CRD).query;
   const revisionCrd = crdState(crds, crdError, REVISION_CRD);
   // While Headlamp probes the apiVersions, the list is null with isLoading
-  // false; calling that "not managed" flashed the "No istiod" warning.
-  const lookup = managedLookup(revisionCrd, revisionQuery.items !== null, revisionQuery.errors);
-  const gatewayQuery = GatewayClass.useList();
+  // false; calling that "not managed" flashed the "No istiod" warning. The
+  // list state also waits for every selected cluster.
+  const lookup = managedLookup(revisionCrd, revisionList.state !== 'loading', revisionQuery.errors);
+  const { query: gatewayQuery, list: gatewayList } = useCoveredList(GatewayClass);
   const [gateways, gatewayError] = gatewayQuery;
-  const gatewayListState = listState(gatewayQuery);
-  const istiodListState = listState(deploymentQuery);
-  const daemonSetListState = listState(daemonSetQuery);
+  const gatewayListState = gatewayList.state;
+  const gatewayListBySettings = limitedOnlyBySettings(gatewayList);
+  const istiodListState = istiodList.state;
+  const daemonSetListState = daemonSetList.state;
 
   // Headlamp drops these from the DaemonSet list, which still answers in full.
-  // Keyed by value: the selected clusters come back as a new array each render.
-  const hiddenKey = hiddenBySettings(dataPlane, clusters, getAllowedNamespaces).join(',');
+  // Keyed by value: the hidden namespaces are worked out anew on every render.
+  const hiddenKey = hiddenNamespaces(dataPlane, readScope.clusters, readScope.limitFor).join(',');
 
   return useMemo(() => {
     const istiod = (deployments ?? []).filter(isIstiod);
@@ -229,6 +243,8 @@ export function useMeshStatus(): MeshStatus {
       managedFound: managed.length > 0,
       namespaceLoading: controlPlane.loading,
       namespaceUnknown: controlPlane.unknown,
+      namespaceKnown: controlPlane.known,
+      runningIstiodFound: hasRunningIstiod(istiod),
       namespaceDenied: controlPlane.denied,
       deploymentsLoading: deploymentQuery.isLoading || istiodListState === 'loading',
       deploymentErrors,
@@ -246,7 +262,7 @@ export function useMeshStatus(): MeshStatus {
       daemonSetErrors,
       ztunnelFound: Boolean(ztunnel),
       cniFound: Boolean(cni),
-      discoveryScoped: controlPlane.scoped,
+      istiodHidden: controlPlane.istiodHidden,
       hiddenNamespaces: hiddenKey ? hiddenKey.split(',') : [],
     });
 
@@ -262,10 +278,10 @@ export function useMeshStatus(): MeshStatus {
       istiodListState,
       controlPlaneUnknown: controlPlaneState.unknown,
       controlPlaneDenied: controlPlaneState.denied,
-      // A lookup that failed says so, whatever the settings: only one that
-      // answered in full was limited by them alone.
-      controlPlaneScoped:
-        controlPlane.scoped && controlPlane.unknown && controlPlane.discovery === 'complete',
+      istiodHidden: controlPlane.istiodHidden,
+      istiodListLimited: controlPlane.limitedBySettings,
+      istiodWhere: controlPlane.where,
+      istiodElsewhere: controlPlane.runningNamespaces.filter(ns => ns !== controlPlane.namespace),
       managedUnknown: controlPlaneState.managedUnknown,
       controlPlaneForbiddenNamespaces: [
         ...new Set([
@@ -278,8 +294,9 @@ export function useMeshStatus(): MeshStatus {
       gateways: gateways ?? [],
       waypoints,
       gatewayUnknown: Boolean(gatewayError),
-      gatewayLoading: gatewayQuery.isLoading,
+      gatewayLoading: gatewayListState === 'loading',
       gatewayListState,
+      gatewayListBySettings,
       ambientEnabled: Boolean(ztunnel),
       ztunnelUnknown: dataPlaneState.ztunnelUnknown,
       cniUnknown: dataPlaneState.cniUnknown,
@@ -287,7 +304,7 @@ export function useMeshStatus(): MeshStatus {
       dataPlaneNamespaceUnconfirmed: dataPlaneState.namespaceUnconfirmed,
       dataPlaneListFailed: dataPlaneState.listFailed,
       dataPlaneForbiddenNamespaces: forbiddenDataPlaneNamespaces(daemonSetErrors),
-      dataPlaneNamespaceScoped: dataPlaneState.namespaceScoped,
+      dataPlaneIstiodHidden: dataPlaneState.istiodHidden,
       dataPlaneHiddenNamespaces: dataPlaneState.hiddenNamespaces,
       dataPlaneLoading: dataPlaneState.loading,
       loading:
@@ -312,16 +329,8 @@ export function useMeshStatus(): MeshStatus {
     gatewayError,
     gatewayQuery.isLoading,
     gatewayListState,
+    gatewayListBySettings,
     istiodListState,
     hiddenKey,
   ]);
-}
-
-/**
- * The mesh root namespace, where mesh-wide PeerAuthentication and
- * AuthorizationPolicy live. Falls back to the control-plane namespace when the
- * mesh config is missing or unreadable.
- */
-export function useRootNamespace(): string {
-  return useMeshConfig().rootNamespace;
 }

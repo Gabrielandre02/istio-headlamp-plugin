@@ -1,13 +1,12 @@
 import { Icon } from '@iconify/react';
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { Link, SectionBox, SectionHeader } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
-import { getAllowedNamespaces } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { Alert, Box, Card, CardContent, Chip, Typography } from '@mui/material';
 import { Fragment, ReactNode, useMemo } from 'react';
 import { MeshBadge } from '../components/common/Badges';
 import { ChipList } from '../components/common/SpecSection';
 import { Mono, SpecTable } from '../components/detail/Table';
-import { clustersPending, isIncomplete, ListState, listState } from '../lib/access';
+import { ListState } from '../lib/access';
 import {
   DataPlaneGap,
   dataPlaneUnknownDetail,
@@ -29,9 +28,13 @@ import {
   describeEnrolment,
   enrolmentEmptyText,
   enrolmentNote,
-  namespacesScoped,
+  istiodCountText,
   showEnrolmentCounts,
+  waypointsEmptyText,
+  waypointsNote,
+  waypointsTitle,
 } from '../lib/overviewParse';
+import { useCoveredList } from '../lib/useReadScope';
 
 /**
  * Mesh Overview: the page that answers "what kind of mesh is this, and is it healthy"
@@ -41,17 +44,17 @@ export function MeshOverview() {
   const status = useMeshStatus();
   const { crds, state: crdState, pending: crdPending } = useIstioCrds();
   const crdCoverage: Coverage = { state: crdState, pending: crdPending };
-  const nsQuery = K8s.ResourceClasses.Namespace.useList();
+  const { query: nsQuery, list: nsList } = useCoveredList(K8s.ResourceClasses.Namespace);
   const [namespaces] = nsQuery;
   // A refused or pending list comes back empty; only an answered one says
   // that no namespace is enrolled or that no Istio CRD is installed.
-  const clusters = K8s.useSelectedClusters();
   // With allowed namespaces set, Headlamp lists only those, so a list that
-  // answered in full is still not every namespace.
+  // answered in full is still not every namespace: the counts say so.
   const nsCoverage: Coverage = {
-    state: listState(nsQuery, clusters),
-    pending: clustersPending(nsQuery, clusters),
-    scoped: namespacesScoped(nsQuery, clusters, getAllowedNamespaces),
+    state: nsList.fetched,
+    pending: nsList.pending,
+    scoped: nsList.limited,
+    missing: nsList.missingNamespaces,
   };
   const injectors = useSidecarInjectors();
 
@@ -78,9 +81,18 @@ export function MeshOverview() {
     return (
       <SectionBox title="Istio">
         <Alert severity="warning">
-          No <Mono>istiod</Mono> Deployment found in <Mono>{status.namespace}</Mono>. Either Istio
-          is not installed, it lives in another namespace, or this account cannot read that
-          namespace.
+          {status.istiodWhere === 'none' ? (
+            <>
+              No <Mono>istiod</Mono> Deployment was found in any namespace. Either Istio is not
+              installed, or its control plane runs elsewhere (a remote or external control plane).
+            </>
+          ) : (
+            <>
+              No <Mono>istiod</Mono> Deployment found in <Mono>{status.namespace}</Mono>. Either
+              Istio is not installed, it lives in another namespace, or this account cannot read
+              that namespace.
+            </>
+          )}
         </Alert>
       </SectionBox>
     );
@@ -121,10 +133,10 @@ export function MeshOverview() {
             status.controlPlaneLoading
               ? 'Checking the control plane'
               : status.controlPlaneUnknown
-              ? status.managedUnknown
+              ? status.istiodHidden
+                ? 'No running istiod among the namespaces listed'
+                : status.managedUnknown
                 ? 'ControlPlaneRevision access denied in istio-system'
-                : status.controlPlaneScoped
-                ? 'No istiod in the namespaces cluster settings allow'
                 : status.controlPlaneDenied
                 ? `Deployment access denied in ${
                     status.controlPlaneForbiddenNamespaces.join(', ') || 'the cluster'
@@ -132,7 +144,12 @@ export function MeshOverview() {
                 : 'Deployment listing failed'
               : managedOnly
               ? `Google-managed: ${status.managed.map(m => m.name).join(', ')}${managedNote}`
-              : istiods.text
+              : istiodCountText(
+                  istiods.text,
+                  status.namespace,
+                  status.istiodListLimited,
+                  status.istiodElsewhere
+                )
           }
           tone={
             status.controlPlaneLoading
@@ -267,7 +284,11 @@ export function MeshOverview() {
         />
       </SectionBox>
 
-      <WaypointSection waypoints={status.waypoints} state={status.gatewayListState} />
+      <WaypointSection
+        waypoints={status.waypoints}
+        state={status.gatewayListState}
+        bySettings={status.gatewayListBySettings}
+      />
 
       <SectionBox title="Installed Istio APIs">
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
@@ -288,48 +309,32 @@ export function MeshOverview() {
   );
 }
 
-export const WAYPOINTS_UNREADABLE =
-  'Unknown — Gateways are not readable, so waypoints cannot be listed.';
-
-/** What an empty waypoint list means, given how far the Gateway list got. */
-export function waypointsEmptyText(state: ListState): string {
-  if (state === 'loading') return 'Loading waypoints…';
-  if (isIncomplete(state)) return WAYPOINTS_UNREADABLE;
-  // No claim about what is enforced: sidecars enforce L7 policy with no
-  // waypoint at all.
-  return 'No waypoints deployed.';
-}
-
 export function WaypointSection({
   waypoints,
   state,
+  bySettings = false,
 }: {
   waypoints: any[];
   /** How far the Gateway list can be trusted. */
   state: ListState;
+  /** Only the cluster settings cut the Gateway list short. */
+  bySettings?: boolean;
 }) {
-  const incomplete = isIncomplete(state);
+  const note = waypointsNote(waypoints.length, state, bySettings);
   return (
-    <SectionBox
-      title={
-        // A count is only a total when every scope answered.
-        incomplete
-          ? `Waypoints${waypoints.length ? ` (${waypoints.length} readable)` : ''}`
-          : `Waypoints (${waypoints.length})`
-      }
-    >
+    <SectionBox title={waypointsTitle(waypoints.length, state, bySettings)}>
       <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
         Waypoints are Gateways of class <Mono>istio-waypoint</Mono>. They provide the L7 features
         that ztunnel does not: HTTP-level authorization, routing and telemetry.
       </Typography>
-      {incomplete && waypoints.length > 0 && (
+      {note && (
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-          Some Gateways are not readable, so more waypoints may exist.
+          {note}
         </Typography>
       )}
       <SpecTable
         items={waypoints}
-        emptyText={waypointsEmptyText(state)}
+        emptyText={waypointsEmptyText(state, bySettings)}
         columns={[
           {
             label: 'Name',

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { clustersPending, isForbidden, listState } from '../lib/access';
+import { clustersPending, failuresIn, isForbidden, listState } from '../lib/access';
 
 /**
  * A `useList()` result as Headlamp returns it: an object with `items`, `error`
@@ -137,6 +137,23 @@ describe('listState', () => {
       expect(listState(answeredBy(['a'], [refusedInB]), ['a', 'b', 'c'])).toBe('partial');
     });
 
+    // Headlamp lists a limited cluster one namespace at a time and keys it in
+    // as soon as one of them answers.
+    it('waits for a cluster whose other namespaces are still loading', () => {
+      const someAnswered = { items: [], clusterResults: { a: { items: [], isLoading: true } } };
+      expect(clustersPending(someAnswered, ['a'])).toBe(true);
+      expect(listState(someAnswered, ['a'])).toBe('loading');
+    });
+
+    it('waits for a cluster still loading one namespace after another failed', () => {
+      const refusedInA = { ...forbidden, cluster: 'a' };
+      const mixed = {
+        ...query([], refusedInA, [refusedInA]),
+        clusterResults: { a: { items: [], isLoading: true } },
+      };
+      expect(clustersPending(mixed, ['a'])).toBe(true);
+    });
+
     it('cannot tell without clusterResults, clusters, or after the probe failed', () => {
       expect(clustersPending(query([{}], null), ['a', 'b'])).toBe(false);
       expect(clustersPending(answeredBy(['a']), [])).toBe(false);
@@ -147,5 +164,24 @@ describe('listState', () => {
   it('tolerates a missing query', () => {
     expect(listState(undefined)).toBe('loading');
     expect(listState(null)).toBe('loading');
+  });
+});
+
+describe('failuresIn', () => {
+  const query = {
+    errors: [
+      { status: 403, cluster: 'a', namespace: 'web' },
+      { status: 500, cluster: 'b', namespace: 'shop' },
+    ],
+  };
+
+  // Listed a namespace at a time, a failure in web says nothing of shop.
+  it('keeps the failures of the scope, and those of no particular one', () => {
+    expect(failuresIn(query, { cluster: 'a', namespace: 'shop' })).toEqual([]);
+    expect(failuresIn(query, { cluster: 'a', namespace: 'web' })).toHaveLength(1);
+    expect(failuresIn(query, { namespace: 'shop' })).toHaveLength(1);
+    expect(
+      failuresIn({ error: { status: 403 } }, { cluster: 'a', namespace: 'shop' })
+    ).toHaveLength(1);
   });
 });

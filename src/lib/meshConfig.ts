@@ -1,7 +1,6 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { useMemo } from 'react';
-import { listState } from './access';
-import { useControlPlaneNamespace } from './controlPlane';
+import { IstiodWhere, useControlPlaneNamespace } from './controlPlane';
 import {
   MeshDefaultConfig,
   meshRootNamespace,
@@ -9,6 +8,8 @@ import {
   parseMeshConfig,
   pickMeshConfigMap,
 } from './meshConfigParse';
+import { limitedOnlyBySettings } from './readScope';
+import { useCoveredList } from './useReadScope';
 
 export * from './meshConfigParse';
 
@@ -41,39 +42,64 @@ export interface MeshConfigResult {
    * answered (a 500 is no better than a 403), the control-plane
    * namespace's ConfigMaps were listed, and the mesh configs there (one per
    * revision) all parse and name the same root. Otherwise
-   * `rootNamespace` is the control-plane namespace by default, and a mesh
-   * config elsewhere would go unseen.
+   * `rootNamespace` is Istio's default, and a mesh config elsewhere would go
+   * unseen.
    */
   rootVerified: boolean;
-  /** The namespace istiod runs in was found, not the `istio-system` fallback. */
-  namespaceKnown: boolean;
+  /** How far `namespace`, and the mesh config read from it, is known (`istiodWhere`). */
+  where: IstiodWhere;
+  /** The mesh configs the running istiods in `namespace` read (`runningMeshConfigNames`). */
+  runningMeshConfigs: string[];
+  /** A running istiod in `namespace` merges in a shared mesh config (`sharesMeshConfig`). */
+  sharesMeshConfig: boolean;
+  /** A managed control plane serves the cluster and no istiod was found. */
+  managed: boolean;
+  /** Other namespaces a running istiod was found in. */
+  elsewhere: string[];
+  /** Only the cluster settings kept the mesh config ConfigMaps from being read. */
+  configMapsBySettings: boolean;
 }
 
 export function useMeshConfig(): MeshConfigResult {
   const {
     namespace,
     loading: namespaceLoading,
-    known: namespaceKnown,
+    where,
+    sharesMeshConfig,
+    managed,
+    runningNamespaces,
     stoppedMeshConfigs,
     runningMeshConfigs,
   } = useControlPlaneNamespace();
+  // Keyed by value, as the lists below.
+  const elsewhereKey = runningNamespaces.filter(ns => ns !== namespace).join(',');
   // Keyed by value: the lists are rebuilt whenever the lookup refreshes.
   const stoppedKey = stoppedMeshConfigs.join(',');
   const runningKey = runningMeshConfigs.join(',');
-  const configMapQuery = K8s.ResourceClasses.ConfigMap.useList({ namespace });
+  const { query: configMapQuery, list: configMapList } = useCoveredList(
+    K8s.ResourceClasses.ConfigMap,
+    { namespace }
+  );
   const [configMaps, error] = configMapQuery;
-  const configMapState = listState(configMapQuery);
-  const rootVerified = !namespaceLoading && namespaceKnown && configMapState === 'complete';
+  const configMapState = configMapList.state;
+  const configMapsBySettings = limitedOnlyBySettings(configMapList);
+  const rootVerified = !namespaceLoading && where === 'known' && configMapState === 'complete';
 
   return useMemo(() => {
-    if (namespaceLoading || configMaps === null) {
+    // Another selected cluster may not have answered yet though items arrived.
+    if (namespaceLoading || configMapState === 'loading' || configMaps === null) {
       return {
-        rootNamespace: meshRootNamespace(undefined, namespace),
+        rootNamespace: meshRootNamespace(undefined),
         namespace,
-        loading: namespaceLoading || !error,
+        loading: namespaceLoading || configMapState === 'loading' || !error,
         error,
         rootVerified,
-        namespaceKnown,
+        where,
+        runningMeshConfigs: runningKey ? runningKey.split(',') : [],
+        sharesMeshConfig,
+        managed,
+        elsewhere: elsewhereKey ? elsewhereKey.split(',') : [],
+        configMapsBySettings,
       };
     }
 
@@ -84,7 +110,7 @@ export function useMeshConfig(): MeshConfigResult {
 
     return {
       meshConfig,
-      rootNamespace: meshRootNamespace(meshConfig, namespace),
+      rootNamespace: meshRootNamespace(meshConfig),
       namespace,
       defaultConfig: meshConfig?.defaultConfig as MeshDefaultConfig | undefined,
       sourceName: candidate?.metadata.name,
@@ -92,16 +118,26 @@ export function useMeshConfig(): MeshConfigResult {
       error,
       // Per-revision mesh configs that disagree on the root leave it open.
       rootVerified:
-        rootVerified && meshRootsAgree(configMaps as any[], namespace, stopped, running),
-      namespaceKnown,
+        rootVerified && meshRootsAgree(configMaps as any[], stopped, running, sharesMeshConfig),
+      where,
+      runningMeshConfigs: running,
+      sharesMeshConfig,
+      managed,
+      elsewhere: elsewhereKey ? elsewhereKey.split(',') : [],
+      configMapsBySettings,
     };
   }, [
     namespace,
     namespaceLoading,
-    namespaceKnown,
+    where,
+    sharesMeshConfig,
+    managed,
+    elsewhereKey,
     configMaps,
     error,
     rootVerified,
+    configMapsBySettings,
+    configMapState,
     stoppedKey,
     runningKey,
   ]);

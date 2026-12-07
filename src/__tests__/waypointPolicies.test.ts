@@ -3,7 +3,6 @@ import { MeshRoot } from '../lib/policyScope';
 import {
   GATEWAY_API_GROUP,
   policiesForWaypoint,
-  policyListReaches,
   PolicyWithRefs,
   rootUnknownReason,
   TargetRefLike,
@@ -48,6 +47,10 @@ describe('waypointRefMatch', () => {
   it('matches a Gateway ref only from the waypoint namespace', () => {
     expect(waypointRefMatch(gatewayRef(), 'shop', WAYPOINT)).toBe('gateway');
     expect(waypointRefMatch(gatewayRef(), 'legacy', WAYPOINT)).toBeUndefined();
+    // pkg/config/model.go reads a missing group as core, which no Gateway is.
+    expect(
+      waypointRefMatch(gatewayRef('shop-waypoint', { group: undefined }), 'shop', WAYPOINT)
+    ).toBeUndefined();
     // istiod skips a ref naming another namespace, whatever the policy's.
     expect(
       waypointRefMatch(gatewayRef('shop-waypoint', { namespace: 'shop' }), 'legacy', WAYPOINT)
@@ -177,7 +180,7 @@ describe('policiesForWaypoint', () => {
 
 describe('waypointRoot', () => {
   const known: MeshRoot = { state: 'known', namespace: 'mesh-root' };
-  const one = { clusters: 1, discoveryLimited: false };
+  const one = { clusters: 1, where: 'known' as const };
 
   it('takes the mesh config root with one cluster and discovery not limited', () => {
     expect(waypointRoot(known, one)).toEqual(known);
@@ -188,57 +191,24 @@ describe('waypointRoot', () => {
     expect(waypointRoot(known, { ...one, clusters: 2 })).toEqual({ state: 'unknown' });
   });
 
-  // Settings that list only some namespaces can hide istiod, leaving
-  // istio-system as the root only by default.
-  it('counts the root as unknown when settings may hide istiod', () => {
-    expect(waypointRoot(known, { ...one, discoveryLimited: true })).toEqual({ state: 'unknown' });
+  // Short of a known istiod namespace, istio-system is the root only by default.
+  it('counts the root as unknown where the namespace istiod runs in is not known', () => {
+    for (const where of ['hidden', 'istio-system-hidden', 'not-found', 'none'] as const) {
+      expect(waypointRoot(known, { ...one, where })).toEqual({ state: 'unknown' });
+    }
   });
 
   it('says why the root is not known', () => {
     expect(rootUnknownReason(known, { ...one, clusters: 2 })).toBe(
       'is not read per cluster while several clusters are selected'
     );
-    expect(rootUnknownReason(known, { ...one, discoveryLimited: true })).toBe(
+    expect(rootUnknownReason(known, { ...one, where: 'hidden' })).toBe(
       'cannot be confirmed: cluster settings limit the namespaces listed, and no running istiod is among them'
+    );
+    expect(rootUnknownReason(known, { ...one, where: 'none' })).toBe(
+      'cannot be confirmed: no istiod was found in any namespace (Istio is not installed, or its control plane runs elsewhere)'
     );
     expect(rootUnknownReason({ state: 'loading' }, one)).toBe('is still being read');
     expect(rootUnknownReason({ state: 'unknown' }, one)).toBe('could not be confirmed');
-  });
-});
-
-describe('policyListReaches', () => {
-  const root: MeshRoot = { state: 'known', namespace: 'istio-system' };
-  const shop = { namespace: 'shop' };
-  const listed = (...names: string[]) => ({ listed: names.map(name => ({ name })) });
-
-  it('reaches every policy when the settings limit no namespace', () => {
-    expect(policyListReaches(shop, root, null)).toBe(true);
-    expect(policyListReaches(shop, { state: 'unknown' }, null)).toBe(true);
-  });
-
-  it('reaches them when the waypoint namespace and the root are both listed', () => {
-    expect(policyListReaches(shop, root, listed('shop', 'istio-system'))).toBe(true);
-  });
-
-  it('falls short when the settings leave out the root or the waypoint namespace', () => {
-    expect(policyListReaches(shop, root, listed('shop'))).toBe(false);
-    expect(policyListReaches(shop, root, listed('istio-system'))).toBe(false);
-  });
-
-  it('falls short when the root or the listed namespaces are not known', () => {
-    expect(policyListReaches(shop, { state: 'unknown' }, listed('shop', 'istio-system'))).toBe(
-      false
-    );
-    expect(policyListReaches(shop, root, { listed: null })).toBe(false);
-  });
-
-  it("counts only the waypoint's own cluster's namespaces", () => {
-    const scope = {
-      listed: [
-        { name: 'shop', cluster: 'a' },
-        { name: 'istio-system', cluster: 'b' },
-      ],
-    };
-    expect(policyListReaches({ namespace: 'shop', cluster: 'a' }, root, scope)).toBe(false);
   });
 });

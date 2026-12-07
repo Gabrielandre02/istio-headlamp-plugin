@@ -1,6 +1,8 @@
 import { SectionBox, SectionHeader } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Alert, Box, Typography } from '@mui/material';
+import type { IstiodWhere } from '../../lib/controlPlaneParse';
 import { isForbidden, useMeshConfig } from '../../lib/meshConfig';
+import { meshDefaultMissingText, meshDefaultScopeText } from '../../lib/meshConfigParse';
 import { ProxyConfig } from '../../resources/networking';
 import { GenericList } from '../common/GenericList';
 import { InlineSpec } from '../common/InlineSpec';
@@ -18,7 +20,19 @@ import { Mono } from './Table';
  * with.
  */
 export function ProxyConfigsPage() {
-  const { defaultConfig, sourceName, namespace, loading, error } = useMeshConfig();
+  const {
+    defaultConfig,
+    sourceName,
+    namespace,
+    loading,
+    error,
+    configMapsBySettings,
+    where,
+    runningMeshConfigs,
+    sharesMeshConfig,
+    managed,
+    elsewhere,
+  } = useMeshConfig();
 
   return (
     <Box sx={{ pb: 6 }}>
@@ -30,6 +44,12 @@ export function ProxyConfigsPage() {
         namespace={namespace}
         loading={loading}
         error={error}
+        bySettings={configMapsBySettings}
+        where={where}
+        runningMeshConfigs={runningMeshConfigs}
+        sharesMeshConfig={sharesMeshConfig}
+        managed={managed}
+        elsewhere={elsewhere}
       />
 
       <ProxyConfigOverrides />
@@ -43,12 +63,30 @@ function MeshDefaultSection({
   namespace,
   loading,
   error,
+  bySettings,
+  where,
+  runningMeshConfigs,
+  sharesMeshConfig,
+  managed,
+  elsewhere,
 }: {
   defaultConfig?: Record<string, unknown>;
   sourceName?: string;
   namespace: string;
   loading: boolean;
   error: unknown;
+  /** Only the cluster settings kept the ConfigMaps in `namespace` from being read. */
+  bySettings: boolean;
+  /** How far `namespace`, and the ConfigMap read from it, is known (`istiodWhere`). */
+  where: IstiodWhere;
+  /** The mesh configs the running istiods read (`runningMeshConfigNames`). */
+  runningMeshConfigs: string[];
+  /** A running istiod merges in a shared mesh config (`sharesMeshConfig`). */
+  sharesMeshConfig: boolean;
+  /** A managed control plane serves the cluster and no istiod was found. */
+  managed: boolean;
+  /** Other namespaces a running istiod was found in. */
+  elsewhere: string[];
 }) {
   if (loading) return null;
 
@@ -68,9 +106,16 @@ function MeshDefaultSection({
     return (
       <SectionBox title="Mesh default">
         <Typography variant="body2" color="text.secondary">
-          {sourceName
-            ? `${sourceName} defines no meshConfig.defaultConfig, so proxies run with Istio's built-in defaults.`
-            : `No istio ConfigMap was found in ${namespace}.`}
+          {meshDefaultMissingText({
+            sourceName,
+            namespace,
+            bySettings,
+            where,
+            runningMeshConfigs,
+            sharesMeshConfig,
+            managed,
+            elsewhere,
+          })}
         </Typography>
       </SectionBox>
     );
@@ -101,8 +146,16 @@ function MeshDefaultSection({
     <SpecSection title="Mesh default" rows={rows}>
       <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>
         From <Mono>{`${namespace}/${sourceName}`}</Mono>, key <Mono>mesh</Mono> →{' '}
-        <Mono>defaultConfig</Mono>. These apply to every proxy in the mesh unless a ProxyConfig
-        below overrides them.
+        <Mono>defaultConfig</Mono>.{' '}
+        {meshDefaultScopeText({
+          sourceName: sourceName ?? '',
+          namespace,
+          where,
+          runningMeshConfigs,
+          sharesMeshConfig,
+          managed,
+          elsewhere,
+        })}
       </Typography>
       {Object.keys(remaining).length > 0 && (
         <Box sx={{ mt: 2 }}>

@@ -1,20 +1,18 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { useMemo } from 'react';
-import { listState } from './access';
 import {
-  backendFailures,
   BackendList,
+  backendListOf,
   failedClusters,
   injectorServiceNamespaces,
   InjectorState,
   injectorsWithBackends,
   namespaceInjectors,
 } from './injectionParse';
-import { ISTIO_SYSTEM_NAMESPACE } from './labels';
-
-/** Matches no object: a list that has to run but is not needed. */
-const NO_OBJECT = 'metadata.name=-';
+import { ISTIO_SYSTEM_NAMESPACE, NO_OBJECT } from './labels';
+import { hiddenScopes, ListCoverage } from './readScope';
+import { useCoveredList, useReadScope } from './useReadScope';
 
 /** Not in Headlamp's ResourceClasses, so declared here like ControlPlaneRevision. */
 class MutatingWebhookConfiguration extends KubeObject<any> {
@@ -37,7 +35,7 @@ class MutatingWebhookConfiguration extends KubeObject<any> {
  * verdict is the selectors' alone.
  */
 export function useSidecarInjectors(): InjectorState {
-  const query = MutatingWebhookConfiguration.useList();
+  const { query } = useCoveredList(MutatingWebhookConfiguration);
   const { items, error, errors } = query;
   // While Headlamp probes the API the list is null with no error yet.
   const loading = items === null && !error;
@@ -56,12 +54,22 @@ export function useSidecarInjectors(): InjectorState {
     namespaces.length === 0
       ? { namespace: ISTIO_SYSTEM_NAMESPACE, fieldSelector: NO_OBJECT }
       : { namespace: namespaces.length === 1 ? namespaces[0] : namespaces };
-  const serviceQuery = K8s.ResourceClasses.Service.useList(backendQuery);
-  const deploymentQuery = K8s.ResourceClasses.Deployment.useList(backendQuery);
-  const sliceQuery = K8s.ResourceClasses.EndpointSlice.useList(backendQuery);
-  const services = useBackendList(serviceQuery);
-  const deployments = useBackendList(deploymentQuery);
-  const endpointSlices = useBackendList(sliceQuery);
+  // A backend in a namespace the settings leave out was not read, which
+  // leaves its injector unconfirmed rather than "no Service".
+  const { clusters, limitFor } = useReadScope();
+  const hiddenKey = JSON.stringify(hiddenScopes(namespaces, clusters, limitFor));
+  const services = useBackendList(
+    useCoveredList(K8s.ResourceClasses.Service, backendQuery),
+    hiddenKey
+  );
+  const deployments = useBackendList(
+    useCoveredList(K8s.ResourceClasses.Deployment, backendQuery),
+    hiddenKey
+  );
+  const endpointSlices = useBackendList(
+    useCoveredList(K8s.ResourceClasses.EndpointSlice, backendQuery),
+    hiddenKey
+  );
   return useMemo(() => {
     const failed = failedClusters([error, ...(errors ?? [])]);
     return {
@@ -73,35 +81,22 @@ export function useSidecarInjectors(): InjectorState {
   }, [loading, injectors, error, errors, services, deployments, endpointSlices]);
 }
 
-/**
- * A backend `useList()` result as `injectorsWithBackends` reads it: `null`
- * while any of its requests is still loading, then what came back and where
- * it failed.
- */
-function useBackendList(query: {
-  items: unknown[] | null;
-  error?: unknown;
-  errors?: unknown[] | null;
-  isLoading?: boolean;
-  clusterResults?: Record<string, unknown> | null;
-}): BackendList {
-  const { items, error, errors, isLoading, clusterResults } = query;
-  const pending = listState(query) === 'loading' || !!isLoading;
-  // Headlamp keeps a result per cluster once it answers; the items of one
-  // cluster arrive while another is still on its way.
-  // Keyed by value: clusterResults is rebuilt on every render.
-  const answeredKey = clusterResults ? Object.keys(clusterResults).sort().join(',') : undefined;
+/** `backendListOf`, kept while its inputs stay the same by value. */
+function useBackendList(
+  covered: { query: Parameters<typeof backendListOf>[0]; list: ListCoverage },
+  /** The scopes the settings leave out (`hiddenScopes`), as JSON so the memo keys by value. */
+  hiddenKey: string
+): BackendList {
+  const { query, list } = covered;
+  const { items, error, errors, clusterResults } = query;
+  const pending = list.state === 'loading';
+  // Keyed by value: clusterResults and the unsent clusters are rebuilt every render.
+  const answeredKey = clusterResults
+    ? [...Object.keys(clusterResults), ...list.notRequested].sort().join(',')
+    : undefined;
   return useMemo(
-    () =>
-      pending
-        ? null
-        : {
-            items: (items ?? []) as any[],
-            failures: backendFailures([error, ...(errors ?? [])]),
-            ...(answeredKey !== undefined
-              ? { answeredClusters: answeredKey ? answeredKey.split(',') : [] }
-              : {}),
-          },
-    [pending, items, error, errors, answeredKey]
+    () => backendListOf(query, list, JSON.parse(hiddenKey)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [pending, items, error, errors, answeredKey, hiddenKey]
   );
 }

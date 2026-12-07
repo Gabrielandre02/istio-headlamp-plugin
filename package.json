@@ -33,6 +33,36 @@
       "@headlamp-k8s",
       "prettier",
       "plugin:jsx-a11y/recommended"
+    ],
+    "rules": {
+      "no-restricted-syntax": [
+        "error",
+        {
+          "selector": "ImportSpecifier[imported.name=/^(listState|clustersPending|getAllowedNamespaces|useKubeObjectList)$/], ExportSpecifier[local.name=/^(listState|clustersPending|getAllowedNamespaces|useKubeObjectList)$/], MemberExpression[property.name=/^(listState|clustersPending|getAllowedNamespaces|useKubeObjectList)$/], MemberExpression[property.value=/^(listState|clustersPending|getAllowedNamespaces|useKubeObjectList)$/], ObjectPattern > Property[key.name=/^(listState|clustersPending|getAllowedNamespaces|useKubeObjectList)$/], ObjectPattern > Property[key.value=/^(listState|clustersPending|getAllowedNamespaces|useKubeObjectList)$/]",
+          "message": "Read a list through useCoveredList (src/lib/useReadScope.ts): it applies the cluster settings that limit the namespaces Headlamp lists, which these helpers do not."
+        },
+        {
+          "selector": "ImportDeclaration[source.value=/access$|k8s.cluster$|useKubeObjectList$/] > ImportNamespaceSpecifier",
+          "message": "Import names from this module explicitly, so the rule on listState, clustersPending and getAllowedNamespaces can see them."
+        },
+        {
+          "selector": "MemberExpression[property.name=/^(use(Api)?List|apiList)$/], MemberExpression[property.value=/^(use(Api)?List|apiList)$/], ObjectPattern > Property[key.name=/^(use(Api)?List|apiList)$/], ObjectPattern > Property[key.value=/^(use(Api)?List|apiList)$/]",
+          "message": "List with useCoveredList (src/lib/useReadScope.ts): it returns the result with how far it can be trusted, cluster settings included."
+        }
+      ]
+    },
+    "overrides": [
+      {
+        "files": [
+          "src/lib/allowedNamespaces.ts",
+          "src/lib/readScope.ts",
+          "src/lib/useReadScope.ts",
+          "src/__tests__/**"
+        ],
+        "rules": {
+          "no-restricted-syntax": "off"
+        }
+      }
     ]
   },
   "overrides": {

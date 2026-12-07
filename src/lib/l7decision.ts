@@ -1,7 +1,13 @@
 import { AuthorizationRule } from '../resources/types';
-import { trustDomainConditionPaths, TrustDomainSupport, ztunnelRules } from './analyze';
+import {
+  trustDomainConditionPaths,
+  TrustDomainSupport,
+  trustDomainSupport,
+  ztunnelRules,
+} from './analyze';
+import { istiodVersions, IstiodWhere } from './controlPlaneParse';
 import { InjectorState } from './injectionParse';
-import { AMBIENT_REDIRECTION, WAYPOINT_FOR } from './labels';
+import { AMBIENT_REDIRECTION, WAYPOINT_FOR, WAYPOINT_INBOUND_BINDING } from './labels';
 import {
   istioInfraRole,
   namespaceMeshState,
@@ -9,6 +15,7 @@ import {
   proxyContainer,
   resolveWaypoint,
 } from './mesh';
+import { rootUnconfirmedWhy } from './meshConfigParse';
 
 /**
  * Whether an AuthorizationPolicy's L7 rules are actually enforced.
@@ -163,6 +170,8 @@ export type L7Coverage =
       services: string[];
       /** Waypoints that only handle workload traffic, when relevant. */
       incompatibleWaypoints?: string[];
+      /** Waypoints whose `allowedRoutes` do not admit the policy's namespace, when relevant. */
+      refusingWaypoints?: string[];
     };
 
 export interface L7Subject {
@@ -196,16 +205,28 @@ export interface L7Inputs {
   ambientUnknownReasons?: string[];
   loading: boolean;
   waypoints: Array<{
+    cluster?: string;
     metadata: {
       name: string;
       namespace?: string;
       uid?: string;
       generation?: number;
       labels?: Record<string, string>;
+      annotations?: Record<string, string>;
     };
-    jsonData?: { status?: GatewayStatus };
+    jsonData?: {
+      spec?: { gatewayClassName?: string; listeners?: GatewayListener[] };
+      status?: GatewayStatus;
+    };
   }>;
+  /**
+   * The GatewayClasses, whose labels and annotations may set the traffic a
+   * waypoint handles and the listener it admits Services by; null when not
+   * readable.
+   */
+  gatewayClasses?: Array<{ metadata: { name: string } & WaypointClass }> | null;
   gateways: Array<{
+    cluster?: string;
     metadata: { name: string; namespace?: string; uid?: string; generation?: number };
     jsonData?: { status?: GatewayStatus };
   }>;
@@ -213,6 +234,12 @@ export interface L7Inputs {
   gatewayUnknown?: boolean;
   /** Gateway API resources are still loading. */
   gatewayLoading?: boolean;
+  /**
+   * Whether Headlamp lists a namespace in the policy's cluster; one its
+   * cluster settings leave out holds Gateways that were never read. Every
+   * namespace when unset.
+   */
+  namespaceListed?: (namespace: string) => boolean;
   /** null means not readable: still loading, or RBAC refused it. */
   namespaces: Array<{
     metadata: { name: string; labels?: Record<string, string> };
@@ -238,16 +265,13 @@ export interface L7Inputs {
   /** The mesh root namespace; a policy there applies across the mesh. */
   rootNamespace?: string;
   /**
-   * False when the mesh config could not be read, so `rootNamespace` is the
-   * control-plane namespace by default and the real root may be elsewhere.
+   * False when the mesh config could not be read, so `rootNamespace` is
+   * Istio's default and the real root may be elsewhere.
    * Unset means confirmed, for callers that know the root.
    */
   rootVerified?: boolean;
-  /**
-   * The namespace istiod runs in was not found, which is why the root could
-   * not be confirmed: its mesh config was never located.
-   */
-  controlPlaneNamespaceUnknown?: boolean;
+  /** How far the namespace istiod runs in is known (`istiodWhere`); unset counts as `known`. */
+  istiodWhere?: IstiodWhere;
   /**
    * Which proxies the cluster's istiod hands trust domains to
    * ({@link trustDomainSupport}). Unset counts as `unknown`.
@@ -258,6 +282,148 @@ export interface L7Inputs {
 interface GatewayStatus {
   addresses?: unknown[];
   conditions?: Array<{ type?: string; status?: string; observedGeneration?: number }>;
+}
+
+/** A Gateway listener, as far as waypoint attachment reads it. */
+export interface GatewayListener {
+  port?: number;
+  protocol?: string;
+  allowedRoutes?: {
+    namespaces?: {
+      from?: string;
+      selector?: { matchLabels?: Record<string, string>; matchExpressions?: unknown[] };
+    };
+  };
+}
+
+/** What of a waypoint's GatewayClass decides how istiod treats it. */
+export interface WaypointClass {
+  annotations?: Record<string, string>;
+  labels?: Record<string, string>;
+}
+
+/**
+ * A waypoint's GatewayClass: empty where it has none, as istiod then reads
+ * the Gateway alone; null where the classes were not read.
+ */
+export function waypointClassOf(
+  waypoint: { jsonData?: { spec?: { gatewayClassName?: string } } },
+  classes: Array<{ metadata: { name: string } & WaypointClass }> | null | undefined
+): WaypointClass | null {
+  if (!classes) return null;
+  const name = waypoint.jsonData?.spec?.gatewayClassName;
+  const found = classes.find(c => c.metadata.name === name)?.metadata;
+  return found ? { annotations: found.annotations, labels: found.labels } : {};
+}
+
+/**
+ * The traffic a waypoint handles: the Gateway's `istio.io/waypoint-for`, else
+ * its class's, else `service` (gatewayToWaypointTransform). Undefined where
+ * the Gateway sets none and its class was not read.
+ */
+export function waypointHandles(
+  waypoint: { metadata: { labels?: Record<string, string> } },
+  waypointClass: WaypointClass | null
+): string | undefined {
+  const own = waypoint.metadata.labels?.[WAYPOINT_FOR];
+  if (own !== undefined) return own;
+  if (waypointClass === null) return undefined;
+  return waypointClass.labels?.[WAYPOINT_FOR] ?? 'service';
+}
+
+/** The inbound binding an annotation asks for, null for none or a value istiod rejects (makeInboundBinding). */
+function inboundBinding(value: string | undefined): { port: number; proxy: boolean } | null {
+  if (value === undefined) return null;
+  const parts = value.split('/');
+  if (parts.length > 2 || (parts[0] !== 'NONE' && parts[0] !== 'PROXY')) return null;
+  const port = parts.length === 2 ? Number.parseInt(parts[1], 10) : 0;
+  return { port: Number.isFinite(port) && port > 0 ? port : 0, proxy: parts[0] === 'PROXY' };
+}
+
+/**
+ * The listener istiod reads `allowedRoutes` from: the one an inbound binding
+ * names by port, or the `istio.io/PROXY` one for a PROXY binding with no
+ * port, else the HBONE listener on 15008 (findBoundListener, makeAllowedRoutes).
+ */
+function admittingListener(
+  listeners: GatewayListener[],
+  binding: { port: number; proxy: boolean } | null
+): GatewayListener | undefined {
+  const bound = !binding
+    ? undefined
+    : binding.port
+    ? listeners.find(l => l.port === binding.port)
+    : binding.proxy
+    ? listeners.find(l => l.protocol === 'istio.io/PROXY')
+    : undefined;
+  return bound ?? listeners.find(l => l.protocol === 'HBONE' && l.port === 15008);
+}
+
+/** Whether a listener's `allowedRoutes` admit `serviceNamespace`: `Same` without them (makeWaypointSelector). */
+function listenerAdmits(
+  listener: GatewayListener | undefined,
+  waypointNamespace: string | undefined,
+  serviceNamespace: string,
+  namespaceLabels: Record<string, string> | null
+): boolean | undefined {
+  const namespaces = listener?.allowedRoutes?.namespaces;
+  switch (namespaces?.from ?? 'Same') {
+    case 'All':
+      return true;
+    case 'Same':
+      return waypointNamespace === serviceNamespace;
+    case 'Selector': {
+      // LabelSelectorAsSelector: no selector admits nothing, an empty one all.
+      const selector = namespaces?.selector;
+      if (!selector) return false;
+      if (selector.matchExpressions?.length || namespaceLabels === null) return undefined;
+      return Object.entries(selector.matchLabels ?? {}).every(
+        ([key, value]) => namespaceLabels[key] === value
+      );
+    }
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Whether a waypoint admits Services from `serviceNamespace`, as istiod
+ * decides it (pilot/pkg/serviceregistry/ambient/waypoints.go): from the
+ * listener the inbound binding on the Gateway, else on its GatewayClass,
+ * picks. Where the class was not read and the Gateway names no binding, any
+ * of its listeners may be the one, so the answer holds only where they all
+ * agree. Undefined where that cannot be told.
+ */
+export function waypointAdmits(
+  waypoint: {
+    metadata: { namespace?: string; annotations?: Record<string, string> };
+    jsonData?: { spec?: { listeners?: GatewayListener[] } };
+  },
+  serviceNamespace: string,
+  /** The Service's Namespace labels; null when not readable. */
+  namespaceLabels: Record<string, string> | null,
+  /** Its GatewayClass (`waypointClassOf`); null when not read. */
+  waypointClass: WaypointClass | null
+): boolean | undefined {
+  const listeners = waypoint.jsonData?.spec?.listeners ?? [];
+  const own = waypoint.metadata.annotations?.[WAYPOINT_INBOUND_BINDING];
+  const candidates =
+    own !== undefined
+      ? [admittingListener(listeners, inboundBinding(own))]
+      : waypointClass === null
+      ? [admittingListener(listeners, null), ...listeners]
+      : [
+          admittingListener(
+            listeners,
+            inboundBinding(waypointClass.annotations?.[WAYPOINT_INBOUND_BINDING])
+          ),
+        ];
+  const answers = new Set(
+    candidates.map(l =>
+      listenerAdmits(l, waypoint.metadata.namespace, serviceNamespace, namespaceLabels)
+    )
+  );
+  return answers.size === 1 ? [...answers][0] : undefined;
 }
 
 /**
@@ -322,11 +488,9 @@ function selectorCoverage(
     return {
       state: 'unknown',
       requirements,
-      reason: `the mesh root namespace is not confirmed (${
-        inputs.controlPlaneNamespaceUnknown
-          ? 'the namespace istiod runs in could not be found, so its mesh config could not be read'
-          : 'mesh config not readable, or its revisions disagree'
-      }), so whether this policy applies mesh-wide is unknown`,
+      reason: `the mesh root namespace is not confirmed (${rootUnconfirmedWhy(
+        inputs.istiodWhere ?? 'known'
+      )}), so whether this policy applies mesh-wide is unknown`,
     };
   }
 
@@ -595,13 +759,18 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
     ambientEnabled,
     ambientUnknown,
     loading,
-    waypoints,
-    gateways,
     gatewayUnknown,
     gatewayLoading,
     namespaces,
     services,
+    namespaceListed = () => true,
   } = inputs;
+  // A Gateway in another selected cluster is another mesh's, even by the same
+  // name: it would hide one this cluster's settings keep from being read.
+  const inPolicyCluster = (o: { cluster?: string }) =>
+    !policy.cluster || !o.cluster || o.cluster === policy.cluster;
+  const waypoints = inputs.waypoints.filter(inPolicyCluster);
+  const gateways = inputs.gateways.filter(inPolicyCluster);
 
   // Unless istiod is known to be patched, source.trustDomain may be an HTTP
   // attribute for ztunnel, so it counts as one: from 1.30.2 sidecars and
@@ -611,6 +780,22 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
     support(inputs) === 'patched' || support(inputs) === 'ignored'
       ? policy.l7Requirements
       : [...policy.l7Requirements, ...trustDomainConditionPaths(policy.spec?.rules)];
+  // A Gateway in a namespace the settings leave out was never read, so not
+  // finding it says nothing about whether it exists.
+  // A target missing from a listed namespace is dangling for certain, so it
+  // is reported before any the settings may hide.
+  const missingTargets = (refs: string[], targetKind: string): L7Coverage => {
+    const listed = refs.filter(ref => namespaceListed(ref.split('/')[0]));
+    if (listed.length > 0) return { state: 'dangling', requirements, missing: listed, targetKind };
+    const namespaces = new Set(refs.map(ref => ref.split('/')[0])).size;
+    return {
+      state: 'unknown',
+      requirements,
+      reason: `${refs.join(', ')} ${refs.length === 1 ? 'is' : 'are'} in ${
+        namespaces === 1 ? 'a namespace' : 'namespaces'
+      } that cluster settings leave out`,
+    };
+  };
   // Sidecars and waypoints only log a dry-run policy's decision. ztunnel does
   // not get it unless a feature flag is on, and before 1.29 a ztunnel that
   // does get it may enforce it; neither is readable here, so say only that the
@@ -658,8 +843,9 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
         !t.name ||
         // istiod treats an empty ref namespace as unset (policyattachment.go).
         (!!t.namespace && t.namespace !== policyNs) ||
+        // istiod reads a missing group as core, which no Gateway matches.
         (t.kind === 'Gateway'
-          ? t.group !== undefined && t.group !== 'gateway.networking.k8s.io'
+          ? t.group !== 'gateway.networking.k8s.io'
           : t.group !== undefined && !['', 'core'].includes(t.group))
     )
   ) {
@@ -711,12 +897,8 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
         )
     );
     if (missingGateways.length > 0) {
-      return {
-        state: 'dangling',
-        requirements,
-        missing: missingGateways.map(t => `${t.namespace || policyNs}/${t.name}`),
-        targetKind: 'Gateway',
-      };
+      const missing = missingGateways.map(t => `${t.namespace || policyNs}/${t.name}`);
+      return missingTargets(missing, 'Gateway');
     }
     if (matched.length > 0) {
       if (matched.some(g => !hasProgrammedAddress(g))) {
@@ -748,7 +930,7 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
     };
   }
 
-  const ns = namespaces.find(n => n.metadata.name === policyNs) ?? null;
+  const ns = namespaces.find(n => n.metadata.name === policyNs && inPolicyCluster(n)) ?? null;
 
   // Namespace matters as much as name: the Service list is scoped to the
   // policy's own namespace, so matching on name alone let a targetRef pointing
@@ -796,16 +978,53 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
   }
   const live = bindings.filter(b => b.name && !b.disabled && backing(b));
 
-  // A waypoint labelled waypoint-for=workload (or none) never sees traffic
-  // addressed to a Service, so istiod does not bind the Service to it. The
-  // label names a real waypoint, which is what made this read as covered.
+  // A waypoint labelled waypoint-for=workload (or none), on the Gateway or its
+  // class, never sees traffic addressed to a Service, so istiod does not bind
+  // the Service to it. The label names a real waypoint, which is what made
+  // this read as covered.
+  const classOf = (b: (typeof bindings)[number]) =>
+    waypointClassOf(backing(b)!, inputs.gatewayClasses);
   const serviceWaypoint = (b: (typeof bindings)[number]) => {
-    const handles = backing(b)?.metadata.labels?.[WAYPOINT_FOR] ?? 'service';
-    return handles === 'service' || handles === 'all';
+    const handles = waypointHandles(backing(b)!, classOf(b));
+    return handles === undefined ? undefined : handles === 'service' || handles === 'all';
   };
-  const wrongKind = live.filter(b => !serviceWaypoint(b));
+  const wrongKind = live.filter(b => serviceWaypoint(b) === false);
+  // istiod binds a Service to a waypoint in another namespace only where the
+  // waypoint's allowedRoutes admit it; the Services here are in policyNs.
+  const admits = (b: (typeof bindings)[number]) =>
+    waypointAdmits(backing(b)!, policyNs, ns?.metadata.labels ?? null, classOf(b));
+  const fitting = live.filter(b => serviceWaypoint(b) === true);
+  const undecided = [
+    ...live.filter(b => serviceWaypoint(b) === undefined),
+    ...fitting.filter(b => admits(b) === undefined),
+  ];
+  const refused = fitting.filter(b => admits(b) === false);
+  // Only where every target is otherwise covered: a target with no fitting
+  // waypoint is unenforced for certain, which an open one must not hide.
+  if (
+    undecided.length > 0 &&
+    refused.length === 0 &&
+    wrongKind.length === 0 &&
+    live.length === bindings.length
+  ) {
+    const names = [...new Set(undecided.map(b => `${b.namespace ?? policyNs}/${b.name}`))];
+    return {
+      state: 'unknown',
+      requirements,
+      reason: `whether ${names.join(', ')} ${
+        names.length === 1 ? 'allows' : 'allow'
+      } Services from namespace ${policyNs} is not known${
+        inputs.gatewayClasses ? '' : ', as the GatewayClasses could not be read'
+      }`,
+    };
+  }
 
-  if (live.length === bindings.length && live.length > 0 && wrongKind.length === 0) {
+  if (
+    live.length === bindings.length &&
+    live.length > 0 &&
+    wrongKind.length === 0 &&
+    refused.length === 0
+  ) {
     return {
       state: 'covered',
       requirements,
@@ -816,28 +1035,48 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
 
   const named = bindings.filter(b => b.name && !b.disabled);
   if (named.length > live.length) {
-    return {
-      state: 'dangling',
-      requirements,
-      missing: [
-        ...new Set(
-          named.filter(b => !live.includes(b)).map(b => `${b.namespace ?? policyNs}/${b.name}`)
-        ),
-      ],
-      targetKind: 'waypoint Gateway',
-    };
+    const missing = [
+      ...new Set(
+        named.filter(b => !live.includes(b)).map(b => `${b.namespace ?? policyNs}/${b.name}`)
+      ),
+    ];
+    return missingTargets(missing, 'waypoint Gateway');
   }
 
   // A targetRef for a Service whose traffic bypasses its waypoint is not handed
   // to ztunnel. Name every affected Service, including those pointing to a
   // workload-only waypoint, so mixed targets do not hide an unenforced policy.
   const unenrolled = targetedServices
-    .filter((_, i) => !live.includes(bindings[i]) || wrongKind.includes(bindings[i]))
+    .filter(
+      (_, i) =>
+        !live.includes(bindings[i]) ||
+        wrongKind.includes(bindings[i]) ||
+        refused.includes(bindings[i])
+    )
     .map(svc => `${svc.metadata.namespace ?? policyNs}/${svc.metadata.name}`);
+  const names = (list: typeof bindings) => [
+    ...new Set(list.map(b => `${b.namespace ?? policyNs}/${b.name}`)),
+  ];
   return {
     state: 'unenforced',
     requirements,
     services: unenrolled,
-    incompatibleWaypoints: [...new Set(wrongKind.map(b => `${b.namespace ?? policyNs}/${b.name}`))],
+    incompatibleWaypoints: names(wrongKind),
+    ...(refused.length > 0 ? { refusingWaypoints: names(refused) } : {}),
   };
+}
+
+/**
+ * Which proxies every running istiod hands trust domains to, from its image
+ * tag (`istiodVersions`). A revision scaled to zero serves no proxy, and the
+ * istiods in view may not be all that run where istiod's namespace is not
+ * known (`istiodWhere`), so the version serving the mesh is then unknown.
+ */
+export function istiodTrustDomainSupport(status: {
+  istiod: Array<{ jsonData?: any }> | undefined;
+  controlPlaneUnknown: boolean;
+  istiodWhere: IstiodWhere;
+}): TrustDomainSupport {
+  if (status.controlPlaneUnknown || status.istiodWhere !== 'known') return 'unknown';
+  return trustDomainSupport(istiodVersions(status.istiod ?? []));
 }

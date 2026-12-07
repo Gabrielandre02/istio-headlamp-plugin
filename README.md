@@ -152,7 +152,8 @@ The plugin needs read access to:
 - **Gateway API:** Gateway objects
 - **Kubernetes resources:** Namespaces, Services, Pods, Deployments and DaemonSets (ztunnel and istio-cni are looked up in every namespace an istiod is in, `istio-system` and `kube-system`)
 - **Optional:** Deployments across namespaces, to find the istiod control-plane namespace (such as `aks-istio-system` on the AKS add-on; an istiod scaled to zero is passed over once its Pods are gone; falls back to `istio-system`). Without them, unless a running istiod is found in `istio-system`, a ztunnel or istio-cni not found in `istio-system` or `kube-system` is shown as "cannot determine" rather than absent, since it may run next to istiod
-- **Optional:** ConfigMaps in that namespace, to find a custom mesh root namespace (falls back to the control-plane namespace). Without them, or when the per-revision mesh configs there name different roots, the root is unconfirmed: an ambient `AuthorizationPolicy` that may be mesh-wide is shown as "cannot determine" rather than judged for one namespace
+- **Optional:** ConfigMaps in that namespace, to find a custom mesh root namespace (Istio's default, `istio-system`, when no mesh config sets one, wherever istiod runs). Without them, or when the per-revision mesh configs there name different roots, the root is unconfirmed: an ambient `AuthorizationPolicy` that may be mesh-wide is shown as "cannot determine" rather than judged for one namespace
+- **Optional:** GatewayClasses (cluster-scoped), whose `istio.io/waypoint-for` label and inbound-binding annotation decide which traffic a waypoint takes and which listener admits Services from other namespaces. Without them, a waypoint with no such label of its own, or whose listeners would admit a Service differently, is shown as unconfirmed, naming the GatewayClasses as what could not be read
 - **Optional:** MutatingWebhookConfigurations (cluster-scoped), to confirm that a sidecar injector selects a namespace. Without them, namespace labels alone decide sidecar mode, and the page says "sidecars, not verified". With them, the Services the injectors call and the Deployments and EndpointSlices in those namespaces show whether the istiod behind an injector is scaled to zero with no ready endpoint on the port the webhook calls. New pods its webhook is called for are then rejected (`failurePolicy: Fail`), or start without a sidecar (`Ignore`) when no other injector is called for them, and AuthorizationPolicies there show "injector stopped". A pod no injector's object selector matches is told a restart adds no sidecar. Where those lists cannot be read, the reason and the policy chip ("injector unconfirmed") say the check could not be made.
 - **Optional:** ControlPlaneRevisions (`mesh.cloud.google.com`) in `istio-system`, to recognise a GKE managed control plane (if that read is denied and no istiod is found, the overview says it cannot determine the control plane)
 - **Optional:** `get` on `services/proxy` in the namespace of each Prometheus-compatible service the Traffic Map tries: the one set for the cluster, the Prometheus plugin's, and the well-known ones found. Without it the map says it is not allowed to read Prometheus.
@@ -297,6 +298,9 @@ reports are not read.
 
 ## Compatibility
 
+- Headlamp v0.46 or later. Whether a list read everything a view needs is decided from how
+  Headlamp keeps each cluster's answers across namespaces, which v0.46 introduced; on older
+  releases a list can read as complete while a namespace is still loading.
 - Istio 1.2x and 1.3x. Each resource registers every API version Istio serves for it
   (`networking.istio.io/v1`, `/v1beta1`, `/v1alpha3`, …) and Headlamp falls back through them.
 - Sidebar entries appear only for CRDs actually installed in the cluster.

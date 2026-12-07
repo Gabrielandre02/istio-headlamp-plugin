@@ -5,11 +5,12 @@ import { Alert, Box, Chip, Typography } from '@mui/material';
 import { useMemo } from 'react';
 import { EnumChip, MeshBadge } from '../components/common/Badges';
 import { Mono, SpecTable } from '../components/detail/Table';
-import { isIncomplete, ListState, listState } from '../lib/access';
+import { isIncomplete } from '../lib/access';
 import { useMeshStatus } from '../lib/detect';
 import { hostMatchesService } from '../lib/host';
 import { useSidecarInjectors } from '../lib/injection';
-import { REVISION, SIDECAR_INJECTION, USE_WAYPOINT } from '../lib/labels';
+import { waypointClassOf } from '../lib/l7decision';
+import { NO_OBJECT, REVISION, SIDECAR_INJECTION, USE_WAYPOINT } from '../lib/labels';
 import {
   namespaceMeshState,
   namespaceOf,
@@ -17,9 +18,11 @@ import {
   proxyContainer,
   resolveWaypoint,
 } from '../lib/mesh';
-import { useMeshConfig } from '../lib/meshConfig';
+import { rootUnconfirmedWhy, useMeshConfig } from '../lib/meshConfig';
 import { EffectiveMtls, effectiveMtls, namespaceWidePolicies } from '../lib/peerAuthScope';
+import { LIMITED_BY_SETTINGS, limitedOnlyBySettings, ListCoverage } from '../lib/readScope';
 import { policiesForService, WaypointUse, waypointUse } from '../lib/servicePolicies';
+import { useCoveredList } from '../lib/useReadScope';
 import { detailRouteName, IstioObject } from '../resources/base';
 import { DestinationRule, ServiceEntry, VirtualService } from '../resources/networking';
 import { AuthorizationPolicy, PeerAuthentication } from '../resources/security';
@@ -62,29 +65,32 @@ function UnknownWaypoint() {
   );
 }
 
-function Unreadable({ what }: { what: string }) {
+function Unreadable({ why }: { why: string }) {
   return (
     <Typography variant="body2" color="text.secondary">
-      unknown — {what} not readable
+      unknown — {why}
     </Typography>
   );
 }
 
 function ResourceLinks({
   items,
-  state,
+  list,
   kind,
   gap,
 }: {
   items: IstioObject[];
   /** How far the list behind `items` can be trusted. */
-  state: ListState;
+  list: ListCoverage;
   /** Plural kind name, for "not readable" text. */
   kind: string;
   /** Another reason the matches may be incomplete, such as an unknown waypoint. */
   gap?: string;
 }) {
+  const { state } = list;
   const incomplete = isIncomplete(state);
+  const bySettings = limitedOnlyBySettings(list);
+  const short = bySettings ? LIMITED_BY_SETTINGS : `some ${kind} not readable`;
   if (items.length === 0) {
     if (state === 'loading') {
       return (
@@ -93,7 +99,8 @@ function ResourceLinks({
         </Typography>
       );
     }
-    if (incomplete) return <Unreadable what={kind} />;
+    if (incomplete)
+      return <Unreadable why={bySettings ? LIMITED_BY_SETTINGS : `${kind} not readable`} />;
     if (gap) {
       return (
         <Typography variant="body2" color="text.secondary">
@@ -119,7 +126,7 @@ function ResourceLinks({
       {(incomplete || gap) && (
         // What is listed is real; more may apply that could not be seen.
         <Typography variant="caption" color="text.secondary">
-          may be incomplete — {incomplete ? `some ${kind} not readable` : gap}
+          may be incomplete — {[incomplete && short, gap].filter(Boolean).join('; ')}
         </Typography>
       )}
     </Box>
@@ -130,24 +137,22 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
   const name = resource.metadata.name;
   const namespace = resource.metadata.namespace ?? '';
 
-  const vsQuery = VirtualService.useList();
-  const drQuery = DestinationRule.useList();
-  const seQuery = ServiceEntry.useList();
-  // Cluster-wide: mesh-wide policies sit in the root namespace, and a waypoint
+  // Cluster-wide, in this Service's cluster: a host can be routed from any
+  // namespace, mesh-wide policies sit in the root namespace, and a waypoint
   // policy sits wherever the waypoint does.
-  const apQuery = AuthorizationPolicy.useList();
-  const [virtualServices] = vsQuery;
-  const [destinationRules] = drQuery;
-  const [serviceEntries] = seQuery;
-  const [policies] = apQuery;
-  const states = {
-    vs: listState(vsQuery),
-    dr: listState(drQuery),
-    se: listState(seQuery),
-    ap: listState(apQuery),
-  };
-  const [namespaces] = K8s.ResourceClasses.Namespace.useList();
-  const { rootNamespace, rootVerified, loading: meshConfigLoading } = useMeshConfig();
+  const inCluster = resource.cluster ? { cluster: resource.cluster } : {};
+  const vs = useCoveredList(VirtualService, inCluster);
+  const dr = useCoveredList(DestinationRule, inCluster);
+  const se = useCoveredList(ServiceEntry, inCluster);
+  const ap = useCoveredList(AuthorizationPolicy, inCluster);
+  const [virtualServices] = vs.query;
+  const [destinationRules] = dr.query;
+  const [serviceEntries] = se.query;
+  const [policies] = ap.query;
+  const states = { vs: vs.list, dr: dr.list, se: se.list, ap: ap.list };
+  const [namespaces] = useCoveredList(K8s.ResourceClasses.Namespace).query;
+  const meshConfig = useMeshConfig();
+  const { rootNamespace, rootVerified, loading: meshConfigLoading } = meshConfig;
   const confirmedRoot = rootVerified ? rootNamespace : '';
 
   // The Service's own cluster: with several selected, the same names exist in each.
@@ -159,12 +164,18 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
   const usesWaypoint = Boolean(waypoint.name && !waypoint.disabled);
   // Only the named waypoint, read from its own namespace in this cluster. The
   // hook always runs, so without a waypoint it asks for a name that cannot exist.
-  const gatewayQuery = K8s.ResourceClasses.Gateway.useList({
+  const { query: gatewayQuery, list: gatewayList } = useCoveredList(K8s.ResourceClasses.Gateway, {
     namespace: waypointNamespace,
     fieldSelector: `metadata.name=${usesWaypoint ? waypoint.name : '-'}`,
-    ...(resource.cluster ? { cluster: resource.cluster } : {}),
+    ...inCluster,
   });
-  const gatewayState = listState(gatewayQuery);
+  const gatewayState = gatewayList.state;
+  // A GatewayClass may set the traffic a waypoint handles and bind its inbound
+  // traffic to another listener; read only where a waypoint is used.
+  const { query: classQuery, list: classList } = useCoveredList(K8s.ResourceClasses.GatewayClass, {
+    ...inCluster,
+    ...(usesWaypoint ? {} : { fieldSelector: NO_OBJECT }),
+  });
   const waypointGateway = (gatewayQuery.items ?? []).find(
     g =>
       g.metadata.name === waypoint.name &&
@@ -173,13 +184,26 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
   );
   const use: WaypointUse | undefined = !usesWaypoint
     ? undefined
-    : gatewayState === 'loading'
+    : gatewayState === 'loading' || classList.state === 'loading'
     ? undefined
     : gatewayState !== 'complete'
-    ? { state: 'unconfirmed', reason: 'its Gateway is not readable' }
+    ? {
+        state: 'unconfirmed',
+        reason: limitedOnlyBySettings(gatewayList)
+          ? LIMITED_BY_SETTINGS
+          : 'its Gateway is not readable',
+      }
     : !waypointGateway
     ? { state: 'bypassed', reason: 'its Gateway does not exist' }
-    : waypointUse(waypointGateway as any, namespace, ns ? ns.metadata.labels ?? {} : null);
+    : waypointUse(
+        waypointGateway as any,
+        namespace,
+        ns ? ns.metadata.labels ?? {} : null,
+        waypointClassOf(
+          waypointGateway as any,
+          classList.state === 'complete' ? classQuery.items : null
+        )
+      );
   const unknown = waypointUnknown(resource, namespaces, ns);
 
   const matched = useMemo(() => {
@@ -239,17 +263,21 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
     : use?.state === 'unconfirmed'
     ? `waypoint use not confirmed (${use.reason})`
     : rootUnconfirmed
-    ? 'mesh root namespace not confirmed (mesh config not readable, or its revisions disagree)'
+    ? `mesh root namespace not confirmed (${rootUnconfirmedWhy(meshConfig.where)})`
     : undefined;
   // A mesh-wide policy lives in the root namespace, which is not known until
   // the mesh config is read: until then the row is loading, not "none".
   const apGap =
     unreadableGap ?? (meshConfigLoading ? 'mesh root namespace not read yet' : undefined);
   // Waiting for the mesh config or the waypoint Gateway is loading, not a gap.
-  const waypointLoading = usesWaypoint && gatewayState === 'loading';
-  const apState: ListState =
-    (meshConfigLoading || waypointLoading) && states.ap === 'complete' ? 'loading' : states.ap;
-  const anyIncomplete = Boolean(unreadableGap) || Object.values(states).some(isIncomplete);
+  const waypointLoading =
+    usesWaypoint && (gatewayState === 'loading' || classList.state === 'loading');
+  const apList: ListCoverage =
+    (meshConfigLoading || waypointLoading) && states.ap.state === 'complete'
+      ? { ...states.ap, state: 'loading' }
+      : states.ap;
+  const anyIncomplete =
+    Boolean(unreadableGap) || Object.values(states).some(list => isIncomplete(list.state));
   if (total === 0 && !waypoint.name && !anyIncomplete) return null;
 
   return (
@@ -258,22 +286,22 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
         items={[
           {
             label: 'VirtualServices routing to this host',
-            value: <ResourceLinks items={matched.vs} state={states.vs} kind="VirtualServices" />,
+            value: <ResourceLinks items={matched.vs} list={states.vs} kind="VirtualServices" />,
           },
           {
             label: 'DestinationRules for this host',
-            value: <ResourceLinks items={matched.dr} state={states.dr} kind="DestinationRules" />,
+            value: <ResourceLinks items={matched.dr} list={states.dr} kind="DestinationRules" />,
           },
           {
             label: 'ServiceEntries claiming this host',
-            value: <ResourceLinks items={matched.se} state={states.se} kind="ServiceEntries" />,
+            value: <ResourceLinks items={matched.se} list={states.se} kind="ServiceEntries" />,
           },
           {
             label: 'AuthorizationPolicies',
             value: (
               <ResourceLinks
                 items={matched.ap}
-                state={apState}
+                list={apList}
                 kind="AuthorizationPolicies"
                 // A policy on an inherited waypoint, or a mesh-wide one in the
                 // root namespace, applies here too; neither can be found when
@@ -330,7 +358,7 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
 }
 
 export function PodIstioSection({ resource }: { resource: KubeObject }) {
-  const [namespaces] = K8s.ResourceClasses.Namespace.useList();
+  const [namespaces] = useCoveredList(K8s.ResourceClasses.Namespace).query;
   // The Pod's own cluster: several clusters can have a namespace of that name.
   const ns = namespaceOf(resource, namespaces);
   const injectors = useSidecarInjectors();
@@ -388,9 +416,15 @@ export function PodIstioSection({ resource }: { resource: KubeObject }) {
 function MtlsValue({
   mtls,
   rootNamespace,
+  limited,
+  rootWhy,
 }: {
   mtls: EffectiveMtls<PeerAuthentication>;
   rootNamespace: string;
+  /** Only the cluster settings kept the namespace or the root from being read. */
+  limited: { namespace: boolean; root: boolean };
+  /** Why the root is not confirmed (`rootUnconfirmedWhy`). */
+  rootWhy: string;
 }) {
   if (mtls.source === 'loading') {
     return (
@@ -403,17 +437,18 @@ function MtlsValue({
     if (mtls.unreadable === 'root-namespace') {
       return (
         <Typography variant="body2" color="text.secondary">
-          unknown — mesh root namespace not confirmed (mesh config not readable, or its revisions
-          disagree)
+          unknown — mesh root namespace not confirmed ({rootWhy})
         </Typography>
       );
     }
     return (
       <Unreadable
-        what={
-          mtls.unreadable === 'namespace'
-            ? 'PeerAuthentications'
-            : `PeerAuthentications in ${rootNamespace}`
+        why={
+          limited[mtls.unreadable === 'namespace' ? 'namespace' : 'root']
+            ? LIMITED_BY_SETTINGS
+            : mtls.unreadable === 'namespace'
+            ? 'PeerAuthentications not readable'
+            : `PeerAuthentications in ${rootNamespace} not readable`
         }
       />
     );
@@ -452,9 +487,18 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
   // This namespace's cluster only: the same namespace in another selected
   // cluster is another mesh, with its own policies.
   const cluster = resource.cluster ? { cluster: resource.cluster } : {};
-  const paQuery = PeerAuthentication.useList({ namespace: name, ...cluster });
-  const { rootNamespace, rootVerified, loading: meshConfigLoading } = useMeshConfig();
-  const rootPaQuery = PeerAuthentication.useList({ namespace: rootNamespace, ...cluster });
+  const { query: paQuery, list: paList } = useCoveredList(PeerAuthentication, {
+    namespace: name,
+    ...cluster,
+  });
+  const meshConfig = useMeshConfig();
+  const { rootNamespace, rootVerified, loading: meshConfigLoading } = meshConfig;
+  const { query: rootPaQuery, list: rootPaList } = useCoveredList(PeerAuthentication, {
+    namespace: rootNamespace,
+    ...cluster,
+  });
+  const paState = paList.state;
+  const rootPaState = rootPaList.state;
 
   const injectors = useSidecarInjectors();
 
@@ -466,22 +510,22 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
   const mtls = effectiveMtls(
     rootVerified && rootNamespace === name
       ? { items: [], state: 'complete' }
-      : { items: paQuery.items, state: listState(paQuery) },
+      : { items: paQuery.items, state: paState },
     {
       items: rootPaQuery.items,
-      state: meshConfigLoading ? 'loading' : listState(rootPaQuery),
+      state: meshConfigLoading ? 'loading' : rootPaState,
       verified: rootVerified,
     }
   );
   const ignoredPolicies = [
-    ...(listState(paQuery) === 'complete'
+    ...(paState === 'complete'
       ? namespaceWidePolicies({ items: paQuery.items, state: 'complete' }).slice(1)
       : []),
     // Only once the root is confirmed: a guessed root's duplicates are not
     // known to be ignored, and the mTLS row already says the root is open.
     ...(!rootVerified || rootNamespace === name
       ? []
-      : listState(rootPaQuery) === 'complete'
+      : rootPaState === 'complete'
       ? namespaceWidePolicies({ items: rootPaQuery.items, state: 'complete' }).slice(1)
       : []),
   ];
@@ -574,7 +618,15 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
             label: 'Effective mTLS',
             value: (
               <Box>
-                <MtlsValue mtls={mtls} rootNamespace={rootNamespace} />
+                <MtlsValue
+                  mtls={mtls}
+                  rootNamespace={rootNamespace}
+                  limited={{
+                    namespace: limitedOnlyBySettings(paList),
+                    root: limitedOnlyBySettings(rootPaList),
+                  }}
+                  rootWhy={rootUnconfirmedWhy(meshConfig.where)}
+                />
                 {ignoredPolicies.length > 0 && (
                   <Typography variant="caption" color="text.secondary">
                     Ignored newer PeerAuthentications:{' '}

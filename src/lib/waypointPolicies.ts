@@ -14,7 +14,9 @@
  *    the class of every waypoint the plugin lists; it ignores the ref's
  *    namespace, which the CRD keeps empty.
  */
+import type { IstiodWhere } from './controlPlaneParse';
 import { WAYPOINT_GATEWAY_CLASS } from './labels';
+import { istiodWhereWhy } from './meshConfigParse';
 import { MeshRoot } from './policyScope';
 
 export const GATEWAY_API_GROUP = 'gateway.networking.k8s.io';
@@ -50,7 +52,8 @@ export function waypointRefMatch(
     return ref.name === waypoint.name &&
       policyNamespace === waypoint.namespace &&
       (!ref.namespace || ref.namespace === waypoint.namespace) &&
-      (ref.group === undefined || ref.group === GATEWAY_API_GROUP)
+      // istiod reads a missing group as core, which no Gateway matches.
+      ref.group === GATEWAY_API_GROUP
       ? 'gateway'
       : undefined;
   }
@@ -115,11 +118,10 @@ export interface RootContext {
   /** Clusters selected: the mesh config is read for one control plane. */
   clusters: number;
   /**
-   * Cluster settings limit the namespaces listed and no running istiod is
-   * among them, so the control-plane namespace, and the root it falls back
-   * to, may be a guess.
+   * How far the namespace istiod runs in is known (`istiodWhere`); short of
+   * `known`, the root may be Istio's default only by guess.
    */
-  discoveryLimited: boolean;
+  where: IstiodWhere;
 }
 
 /**
@@ -128,41 +130,12 @@ export interface RootContext {
  * may be `istio-system` only by default; either way it counts as unknown.
  */
 export function waypointRoot(configRoot: MeshRoot, context: RootContext): MeshRoot {
-  return context.clusters > 1 || context.discoveryLimited ? { state: 'unknown' } : configRoot;
+  return context.clusters > 1 || context.where !== 'known' ? { state: 'unknown' } : configRoot;
 }
 
 /** Why the mesh root is not known, to finish "…the mesh root namespace, which …". */
 export function rootUnknownReason(configRoot: MeshRoot, context: RootContext): string {
   if (context.clusters > 1) return 'is not read per cluster while several clusters are selected';
-  if (context.discoveryLimited) {
-    return 'cannot be confirmed: cluster settings limit the namespaces listed, and no running istiod is among them';
-  }
+  if (context.where !== 'known') return `cannot be confirmed: ${istiodWhereWhy(context.where)}`;
   return configRoot.state === 'loading' ? 'is still being read' : 'could not be confirmed';
-}
-
-export interface ListedNamespace {
-  name: string;
-  cluster?: string;
-}
-
-/**
- * Whether the policy list can hold every policy attached to `waypoint`. When
- * cluster settings limit the namespaces Headlamp lists (`listed` is then the
- * namespaces it shows, or null if that list is not complete), a policy in
- * another namespace is never read, so the list reaches the waypoint only if
- * its own namespace and the known mesh root are both listed.
- */
-export function policyListReaches(
-  waypoint: { namespace: string; cluster?: string },
-  root: MeshRoot,
-  scope: { listed: ListedNamespace[] | null } | null
-): boolean {
-  if (!scope) return true;
-  const { listed } = scope;
-  if (!listed || root.state !== 'known') return false;
-  const has = (name: string) =>
-    listed.some(
-      n => n.name === name && (!n.cluster || !waypoint.cluster || n.cluster === waypoint.cluster)
-    );
-  return has(waypoint.namespace) && has(root.namespace);
 }
