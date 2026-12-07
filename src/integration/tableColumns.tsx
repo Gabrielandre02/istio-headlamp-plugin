@@ -1,10 +1,16 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { Typography } from '@mui/material';
-import { MeshBadge } from '../components/common/Badges';
+import { MESH_STYLE, MeshBadge } from '../components/common/Badges';
 import { useSidecarInjectors } from '../lib/injection';
-import { namespaceOf, podMeshState, workloadMeshState, workloadPods } from '../lib/mesh';
-import { readFor, requestOf } from '../lib/readScope';
+import { MeshState } from '../lib/mesh';
+import {
+  MeshColumnData,
+  podCellState,
+  podStateFromPod,
+  workloadCellState,
+} from '../lib/meshColumn';
+import { requestOf } from '../lib/readScope';
 import { useCoveredList, useReadScope } from '../lib/useReadScope';
 
 /**
@@ -16,60 +22,60 @@ import { useCoveredList, useReadScope } from '../lib/useReadScope';
  * instead.
  */
 
-function PodMeshCell({ pod }: { pod: KubeObject }) {
+/**
+ * The data the cells last rendered with. Headlamp sorts and searches by
+ * `getValue`, which cannot call hooks, so it works out the same badge from
+ * this. The lists are cluster-wide, so any one cell's data serves every row.
+ */
+const latest: { pods?: MeshColumnData; workloads?: MeshColumnData } = {};
+
+function usePodColumnData(): MeshColumnData {
   // react-query dedupes this across every cell in the table.
   const [namespaces] = useCoveredList(K8s.ResourceClasses.Namespace).query;
-  const ns = namespaceOf(pod, namespaces);
   const injectors = useSidecarInjectors();
-  return <MeshBadge state={podMeshState(pod, ns as any, injectors)} />;
+  return (latest.pods = { namespaces, injectors });
+}
+
+function useWorkloadColumnData(): MeshColumnData {
+  const [namespaces] = useCoveredList(K8s.ResourceClasses.Namespace).query;
+  // Headlamp's workload page lists every pod for its charts, so this reads
+  // the same cached list instead of asking again for each row.
+  const { query } = useCoveredList(K8s.ResourceClasses.Pod);
+  const { clusters, limitFor } = useReadScope();
+  const injectors = useSidecarInjectors();
+  return (latest.workloads = {
+    namespaces,
+    injectors,
+    pods: { query, request: requestOf(K8s.ResourceClasses.Pod, []), clusters, limitFor },
+  });
+}
+
+function PodMeshCell({ pod }: { pod: KubeObject }) {
+  return <MeshBadge state={podCellState(pod, usePodColumnData())} />;
 }
 
 function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
-  const [namespaces] = useCoveredList(K8s.ResourceClasses.Namespace).query;
-  const ns = namespaceOf(workload, namespaces);
-
-  // Headlamp's workload page lists every pod for its charts, so this reads
-  // the same cached list instead of asking again for each row.
-  const { query: podQuery } = useCoveredList(K8s.ResourceClasses.Pod);
-  const [pods] = podQuery;
-  const { clusters, limitFor } = useReadScope();
-  const injectors = useSidecarInjectors();
-
-  const dash = (
+  const state = workloadCellState(workload, useWorkloadColumnData());
+  return state ? (
+    <MeshBadge state={state} />
+  ) : (
     <Typography variant="body2" color="text.disabled">
       —
     </Typography>
   );
-  // A CronJob has no selector and never runs pods of its own.
-  if (!(workload.jsonData as any)?.spec?.selector) return dash;
-
-  const state = pods && workloadMeshState(workloadPods(workload, pods), ns as any, injectors);
-  if (state) return <MeshBadge state={state} />;
-  // A failed list can still hold the pods of the namespaces that answered, so
-  // finding none here does not mean the workload has none. Only this
-  // workload's own cluster and namespace decide, listed one at a time.
-  const read = readFor(
-    podQuery,
-    requestOf(K8s.ResourceClasses.Pod, []),
-    { cluster: workload.cluster, namespace: workload.metadata.namespace ?? '' },
-    clusters,
-    limitFor
-  );
-  if (read === 'unreadable' || read === 'partial') {
-    return <MeshBadge state={{ mode: 'unknown', reason: 'pods not readable' }} />;
-  }
-  // "—" means no pods; until the list arrives we do not know that yet. Listed
-  // a namespace at a time, it holds some namespaces' pods before the rest.
-  if (!pods || read === 'loading') {
-    return <MeshBadge state={{ mode: 'unknown', reason: 'pods still loading' }} />;
-  }
-  return dash;
 }
 
-const meshColumn = (render: (item: any) => JSX.Element) => ({
+/** The badge text, so sorting and search match what the cell shows. */
+const label = (state: MeshState | null) => (state ? MESH_STYLE[state.mode].label : '—');
+
+// Headlamp caches getValue per row until the list changes, which can be before the
+// cells have their data; a sort function is called anew on every sort. Search
+// still reads the cached value.
+const meshColumn = (render: (item: any) => JSX.Element, getValue: (item: any) => string) => ({
   id: 'istio-mesh',
   label: 'Mesh',
-  getValue: () => '',
+  getValue,
+  sort: (a: any, b: any) => getValue(a).localeCompare(getValue(b)),
   render,
   gridTemplate: 'min-content',
 });
@@ -82,13 +88,19 @@ export const meshColumnsProcessor = {
     if (id === 'headlamp-pods') {
       return insertBeforeAge(
         columns,
-        meshColumn(item => <PodMeshCell pod={item} />)
+        meshColumn(
+          item => <PodMeshCell pod={item} />,
+          item => label(latest.pods ? podCellState(item, latest.pods) : podStateFromPod(item))
+        )
       );
     }
     if (id === 'headlamp-workloads') {
       return insertBeforeAge(
         columns,
-        meshColumn(item => <WorkloadMeshCell workload={item} />)
+        meshColumn(
+          item => <WorkloadMeshCell workload={item} />,
+          item => (latest.workloads ? label(workloadCellState(item, latest.workloads)) : '')
+        )
       );
     }
     return columns;

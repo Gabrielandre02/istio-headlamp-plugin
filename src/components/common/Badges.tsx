@@ -8,7 +8,7 @@ import { AppliesToScope, appliesToScope, MeshRoot } from '../../lib/policyScope'
 import { IstioObject } from '../../resources/base';
 import { LabelPairs } from './SpecSection';
 
-const MESH_STYLE: Record<
+export const MESH_STYLE: Record<
   MeshMode,
   { label: string; color: 'success' | 'info' | 'default' | 'warning'; icon: string }
 > = {
