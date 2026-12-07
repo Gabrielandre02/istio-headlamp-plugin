@@ -256,7 +256,11 @@ export function MeshOverview() {
             {
               label: 'Namespace',
               render: r => (
-                <Link routeName="namespace" params={{ name: r.ns.metadata.name }}>
+                <Link
+                  routeName="namespace"
+                  params={{ name: r.ns.metadata.name }}
+                  activeCluster={r.ns.cluster}
+                >
                   {r.ns.metadata.name}
                 </Link>
               ),
@@ -342,6 +346,7 @@ export function WaypointSection({
               <Link
                 routeName="gateway"
                 params={{ name: w.metadata.name, namespace: w.metadata.namespace }}
+                activeCluster={w.cluster}
               >
                 {w.metadata.name}
               </Link>
@@ -350,7 +355,11 @@ export function WaypointSection({
           {
             label: 'Namespace',
             render: w => (
-              <Link routeName="namespace" params={{ name: w.metadata.namespace }}>
+              <Link
+                routeName="namespace"
+                params={{ name: w.metadata.namespace }}
+                activeCluster={w.cluster}
+              >
                 {w.metadata.namespace}
               </Link>
             ),

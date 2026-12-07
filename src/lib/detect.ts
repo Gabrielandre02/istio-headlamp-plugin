@@ -184,9 +184,12 @@ export interface MeshStatus {
  * Deliberately derived from Deployments/DaemonSets rather than from istiod's
  * debug endpoints: those need port-forwarding and elevated RBAC, which most
  * Headlamp users viewing a production cluster will not have.
+ *
+ * With `cluster`, only that cluster is read: a ztunnel or waypoint in another
+ * selected cluster belongs to another mesh.
  */
-export function useMeshStatus(): MeshStatus {
-  const controlPlane = useControlPlaneNamespace();
+export function useMeshStatus(cluster?: string): MeshStatus {
+  const controlPlane = useControlPlaneNamespace(cluster);
   const readScope = useReadScope();
   // Keyed by value: the list is rebuilt whenever the lookup refreshes.
   const istiodNamespacesKey = controlPlane.istiodNamespaces.join(',');
@@ -200,6 +203,7 @@ export function useMeshStatus(): MeshStatus {
   );
   const { query: deploymentQuery, list: istiodList } = useCoveredList(Deployment, {
     namespace: controlPlane.namespace,
+    cluster,
   });
   const [deployments] = deploymentQuery;
   const deploymentErrors = deploymentQuery.errors;
@@ -208,23 +212,25 @@ export function useMeshStatus(): MeshStatus {
   // namespace that failed.
   const { query: daemonSetQuery, list: daemonSetList } = useCoveredList(DaemonSet, {
     namespace: dataPlane,
+    cluster,
   });
   const [daemonSets] = daemonSetQuery;
   const daemonSetErrors = daemonSetQuery.errors;
   const { query: revisionQuery, list: revisionList } = useCoveredList(ControlPlaneRevision, {
     namespace: ISTIO_SYSTEM_NAMESPACE,
+    cluster,
   });
   // A failed probe hands back a new empty array on every render, which would
   // defeat the memo below on every cluster that is not GKE.
   const revisions = revisionQuery.items?.length ? revisionQuery.items : NO_REVISIONS;
   // Shares react-query's cache with useIstioCrds.
-  const [crds, crdError] = useCoveredList(CRD).query;
+  const [crds, crdError] = useCoveredList(CRD, { cluster }).query;
   const revisionCrd = crdState(crds, crdError, REVISION_CRD);
   // While Headlamp probes the apiVersions, the list is null with isLoading
   // false; calling that "not managed" flashed the "No istiod" warning. The
   // list state also waits for every selected cluster.
   const lookup = managedLookup(revisionCrd, revisionList.state !== 'loading', revisionQuery.errors);
-  const { query: gatewayQuery, list: gatewayList } = useCoveredList(GatewayClass);
+  const { query: gatewayQuery, list: gatewayList } = useCoveredList(GatewayClass, { cluster });
   const [gateways, gatewayError] = gatewayQuery;
   const gatewayListState = gatewayList.state;
   const gatewayListBySettings = limitedOnlyBySettings(gatewayList);
@@ -233,7 +239,11 @@ export function useMeshStatus(): MeshStatus {
 
   // Headlamp drops these from the DaemonSet list, which still answers in full.
   // Keyed by value: the hidden namespaces are worked out anew on every render.
-  const hiddenKey = hiddenNamespaces(dataPlane, readScope.clusters, readScope.limitFor).join(',');
+  const hiddenKey = hiddenNamespaces(
+    dataPlane,
+    cluster ? [cluster] : readScope.clusters,
+    readScope.limitFor
+  ).join(',');
 
   return useMemo(() => {
     const istiod = (deployments ?? []).filter(isIstiod);

@@ -33,9 +33,12 @@ class MutatingWebhookConfiguration extends KubeObject<any> {
  * (`injectorsWithBackends`). Each injector is judged from its own cluster
  * and namespace: until those lists answer there, or where they failed, the
  * verdict is the selectors' alone.
+ *
+ * With `cluster`, only that cluster's webhooks and backends, so a failure
+ * elsewhere cannot leave its namespaces unverified.
  */
-export function useSidecarInjectors(): InjectorState {
-  const { query } = useCoveredList(MutatingWebhookConfiguration);
+export function useSidecarInjectors(cluster?: string): InjectorState {
+  const { query } = useCoveredList(MutatingWebhookConfiguration, { cluster });
   const { items, error, errors } = query;
   // While Headlamp probes the API the list is null with no error yet.
   const loading = items === null && !error;
@@ -52,12 +55,14 @@ export function useSidecarInjectors(): InjectorState {
   // cached list other hooks read.
   const backendQuery =
     namespaces.length === 0
-      ? { namespace: ISTIO_SYSTEM_NAMESPACE, fieldSelector: NO_OBJECT }
-      : { namespace: namespaces.length === 1 ? namespaces[0] : namespaces };
+      ? { namespace: ISTIO_SYSTEM_NAMESPACE, fieldSelector: NO_OBJECT, cluster }
+      : { namespace: namespaces.length === 1 ? namespaces[0] : namespaces, cluster };
   // A backend in a namespace the settings leave out was not read, which
   // leaves its injector unconfirmed rather than "no Service".
   const { clusters, limitFor } = useReadScope();
-  const hiddenKey = JSON.stringify(hiddenScopes(namespaces, clusters, limitFor));
+  const hiddenKey = JSON.stringify(
+    hiddenScopes(namespaces, cluster ? [cluster] : clusters, limitFor)
+  );
   const services = useBackendList(
     useCoveredList(K8s.ResourceClasses.Service, backendQuery),
     hiddenKey

@@ -373,7 +373,7 @@ export const ISTIO_RESOURCES: IstioResourceDef[] = [
         'Applies to',
         (a: AuthorizationPolicy) => a.attachmentKind,
         (a: AuthorizationPolicy) => (
-          <AttachmentCell spec={a.spec} namespace={a.metadata.namespace} />
+          <AttachmentCell spec={a.spec} namespace={a.metadata.namespace} cluster={a.cluster} />
         ),
         1.5
       ),

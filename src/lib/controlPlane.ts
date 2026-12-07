@@ -36,8 +36,9 @@ export class ControlPlaneRevision extends KubeObject<any> {
  * The namespace istiod runs in, found from its `app=istiod` label across the
  * cluster; only a running istiod counts (`controlPlaneNamespace`). Accounts
  * that cannot list Deployments cluster-wide get `istio-system`, as before.
+ * With `cluster`, only that cluster is read.
  */
-export function useControlPlaneNamespace(): {
+export function useControlPlaneNamespace(cluster?: string): {
   namespace: string;
   /** Every namespace an istiod was found in, scaled to zero or not, `namespace` among them unless it is the fallback. */
   istiodNamespaces: string[];
@@ -78,21 +79,27 @@ export function useControlPlaneNamespace(): {
   // With allowed namespaces set, Headlamp lists Deployments only there.
   const { query, list: coverage } = useCoveredList(K8s.ResourceClasses.Deployment, {
     labelSelector: ISTIOD_SELECTOR,
+    cluster,
   });
   // Where the cluster-wide lookup fails, istiod may still be read in
   // istio-system, which takes precedence (`controlPlaneNamespace`). Listed as
   // useMeshStatus lists the control-plane namespace, so the two share it.
   const { query: systemQuery, list: systemList } = useCoveredList(K8s.ResourceClasses.Deployment, {
     namespace: ISTIO_SYSTEM_NAMESPACE,
+    cluster,
   });
   const [found] = query;
   const [inSystem] = systemQuery;
   const lookup = coverage.state;
   const limitedBySettings = limitedOnlyBySettings(coverage);
-  const istioSystemListed = namespaceListed(useReadScope().limitFor(), ISTIO_SYSTEM_NAMESPACE);
+  const istioSystemListed = namespaceListed(
+    useReadScope().limitFor(cluster),
+    ISTIO_SYSTEM_NAMESPACE
+  );
   // A managed control plane runs no istiod here; useMeshStatus reads the same list.
   const { query: revisionQuery, list: revisionList } = useCoveredList(ControlPlaneRevision, {
     namespace: ISTIO_SYSTEM_NAMESPACE,
+    cluster,
   });
   const managedFound = (revisionQuery.items?.length ?? 0) > 0;
   const revisionsLoading = revisionList.state === 'loading';

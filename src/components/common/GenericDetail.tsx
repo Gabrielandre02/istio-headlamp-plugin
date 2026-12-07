@@ -1,3 +1,4 @@
+import { Utils } from '@kinvolk/headlamp-plugin/lib';
 import { DetailsGrid, SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Box } from '@mui/material';
 import { ReactNode } from 'react';
@@ -40,8 +41,8 @@ export function GenericDetail<T extends IstioObject>({
   const { name, namespace } = useParams<{ name: string; namespace: string }>();
   // The same reading of the root as the policy lists and the L7 verdict use;
   // with no mesh config at all istiod falls back to its own namespace, which
-  // counts as known.
-  const root = meshRoot(useMeshConfig());
+  // counts as known. Read from the cluster the page shows the resource from.
+  const root = meshRoot(useMeshConfig(Utils.getCluster() ?? undefined));
 
   return (
     // Plugin routes render without the padding Headlamp's own pages get, so the

@@ -79,7 +79,7 @@ export function authorizationPolicySections(ap: AuthorizationPolicy): ReactNode[
  * while istiod is still being read: an empty list then is no unreadable version.
  */
 function TrustDomainCheck({ policy }: { policy: AuthorizationPolicy }) {
-  const meshStatus = useMeshStatus();
+  const meshStatus = useMeshStatus(policy.cluster);
   const { istiod, controlPlaneLoading, istiodListState } = meshStatus;
   const action = policy.action;
   const rules = policy.spec.rules;
@@ -733,7 +733,7 @@ function PeerAuthModeNotices({ policy }: { policy: PeerAuthentication }) {
     namespace: policy.metadata.namespace ?? '',
     attachment: policy.attachmentKind,
     labels: policy.selectorLabels,
-    root: meshRoot(useMeshConfig()),
+    root: meshRoot(useMeshConfig(policy.cluster)),
   });
   if (precedence.state === 'loading' || scope.type === 'pending') return null;
   // istiod drops a selector on a PeerAuthentication in the root namespace.
@@ -852,16 +852,19 @@ export function requestAuthenticationSections(ra: RequestAuthentication): ReactN
 export function AttachmentCell({
   spec,
   namespace,
+  cluster,
 }: {
   spec: AuthorizationPolicySpec;
   namespace?: string;
+  /** The policy's cluster, whose mesh root decides whether it is mesh-wide. */
+  cluster?: string;
 }) {
   const scope = appliesToScope({
     kind: 'AuthorizationPolicy',
     namespace: namespace ?? '',
     attachment: attachmentKind(spec, spec.selector?.matchLabels),
     labels: spec.selector?.matchLabels,
-    root: meshRoot(useMeshConfig()),
+    root: meshRoot(useMeshConfig(cluster)),
   });
   const note = (text: string) => (
     <Typography variant="caption" color="text.secondary">

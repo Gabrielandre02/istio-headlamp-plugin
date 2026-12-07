@@ -41,6 +41,7 @@ function istioRoute(resource: IstioObject) {
   return {
     routeName: detailRouteName(cls.urlSegment),
     params: { namespace: resource.metadata.namespace, name: resource.metadata.name },
+    activeCluster: resource.cluster,
   };
 }
 
@@ -150,15 +151,12 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
   const [serviceEntries] = se.query;
   const [policies] = ap.query;
   const states = { vs: vs.list, dr: dr.list, se: se.list, ap: ap.list };
-  const [namespaces] = useCoveredList(K8s.ResourceClasses.Namespace).query;
-  const meshConfig = useMeshConfig();
+  const [namespaces] = useCoveredList(K8s.ResourceClasses.Namespace, inCluster).query;
+  const meshConfig = useMeshConfig(resource.cluster);
   const { rootNamespace, rootVerified, loading: meshConfigLoading } = meshConfig;
   const confirmedRoot = rootVerified ? rootNamespace : '';
 
-  // The Service's own cluster: with several selected, the same names exist in each.
-  const sameCluster = (o: { cluster?: string }) =>
-    !resource.cluster || !o.cluster || o.cluster === resource.cluster;
-  const ns = (namespaces ?? []).find(n => n.metadata.name === namespace && sameCluster(n)) ?? null;
+  const ns = namespaceOf(resource, namespaces);
   const waypoint = resolveWaypoint(resource, ns as any);
   const waypointNamespace = waypoint.namespace ?? namespace;
   const usesWaypoint = Boolean(waypoint.name && !waypoint.disabled);
@@ -177,10 +175,7 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
     ...(usesWaypoint ? {} : { fieldSelector: NO_OBJECT }),
   });
   const waypointGateway = (gatewayQuery.items ?? []).find(
-    g =>
-      g.metadata.name === waypoint.name &&
-      g.metadata.namespace === waypointNamespace &&
-      sameCluster(g)
+    g => g.metadata.name === waypoint.name && g.metadata.namespace === waypointNamespace
   );
   const use: WaypointUse | undefined = !usesWaypoint
     ? undefined
@@ -207,23 +202,16 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
   const unknown = waypointUnknown(resource, namespaces, ns);
 
   const matched = useMemo(() => {
-    // Config from another selected cluster configures another mesh.
-    const vs = (virtualServices ?? []).filter(
-      v =>
-        sameCluster(v) &&
-        (v.spec.hosts ?? []).some(h => hostMatchesService(h, name, namespace, v.metadata.namespace))
+    const vs = (virtualServices ?? []).filter(v =>
+      (v.spec.hosts ?? []).some(h => hostMatchesService(h, name, namespace, v.metadata.namespace))
     );
-    const dr = (destinationRules ?? []).filter(
-      d =>
-        sameCluster(d) &&
-        (d.host ? hostMatchesService(d.host, name, namespace, d.metadata.namespace) : false)
+    const dr = (destinationRules ?? []).filter(d =>
+      d.host ? hostMatchesService(d.host, name, namespace, d.metadata.namespace) : false
     );
-    const se = (serviceEntries ?? []).filter(
-      s =>
-        sameCluster(s) &&
-        (s.spec.hosts ?? []).some(h => hostMatchesService(h, name, namespace, s.metadata.namespace))
+    const se = (serviceEntries ?? []).filter(s =>
+      (s.spec.hosts ?? []).some(h => hostMatchesService(h, name, namespace, s.metadata.namespace))
     );
-    const ap = policiesForService((policies ?? []).filter(sameCluster), {
+    const ap = policiesForService(policies ?? [], {
       name,
       namespace,
       rootNamespace: confirmedRoot,
@@ -321,6 +309,7 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
                 <Link
                   routeName="gateway"
                   params={{ name: waypoint.name, namespace: waypoint.namespace ?? namespace }}
+                  activeCluster={resource.cluster}
                 >
                   <Mono>{waypoint.name}</Mono>
                 </Link>
@@ -358,10 +347,12 @@ export function ServiceIstioSection({ resource }: { resource: KubeObject }) {
 }
 
 export function PodIstioSection({ resource }: { resource: KubeObject }) {
-  const [namespaces] = useCoveredList(K8s.ResourceClasses.Namespace).query;
+  const [namespaces] = useCoveredList(K8s.ResourceClasses.Namespace, {
+    cluster: resource.cluster,
+  }).query;
   // The Pod's own cluster: several clusters can have a namespace of that name.
   const ns = namespaceOf(resource, namespaces);
-  const injectors = useSidecarInjectors();
+  const injectors = useSidecarInjectors(resource.cluster);
 
   const state = podMeshState(resource, ns as any, injectors);
   const waypoint = resolveWaypoint(resource, ns as any);
@@ -483,7 +474,7 @@ function MtlsValue({
 
 export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
   const name = resource.metadata.name;
-  const { ambientEnabled } = useMeshStatus();
+  const { ambientEnabled } = useMeshStatus(resource.cluster);
   // This namespace's cluster only: the same namespace in another selected
   // cluster is another mesh, with its own policies.
   const cluster = resource.cluster ? { cluster: resource.cluster } : {};
@@ -491,7 +482,7 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
     namespace: name,
     ...cluster,
   });
-  const meshConfig = useMeshConfig();
+  const meshConfig = useMeshConfig(resource.cluster);
   const { rootNamespace, rootVerified, loading: meshConfigLoading } = meshConfig;
   const { query: rootPaQuery, list: rootPaList } = useCoveredList(PeerAuthentication, {
     namespace: rootNamespace,
@@ -500,7 +491,7 @@ export function NamespaceIstioSection({ resource }: { resource: KubeObject }) {
   const paState = paList.state;
   const rootPaState = rootPaList.state;
 
-  const injectors = useSidecarInjectors();
+  const injectors = useSidecarInjectors(resource.cluster);
 
   const state = namespaceMeshState(resource, injectors);
   // One stopped istiod or several, for the warning's wording.

@@ -60,7 +60,8 @@ export interface MeshConfigResult {
   configMapsBySettings: boolean;
 }
 
-export function useMeshConfig(): MeshConfigResult {
+/** With `cluster`, the mesh config of that cluster only. */
+export function useMeshConfig(cluster?: string): MeshConfigResult {
   const {
     namespace,
     loading: namespaceLoading,
@@ -70,7 +71,7 @@ export function useMeshConfig(): MeshConfigResult {
     runningNamespaces,
     stoppedMeshConfigs,
     runningMeshConfigs,
-  } = useControlPlaneNamespace();
+  } = useControlPlaneNamespace(cluster);
   // Keyed by value, as the lists below.
   const elsewhereKey = runningNamespaces.filter(ns => ns !== namespace).join(',');
   // Keyed by value: the lists are rebuilt whenever the lookup refreshes.
@@ -78,7 +79,7 @@ export function useMeshConfig(): MeshConfigResult {
   const runningKey = runningMeshConfigs.join(',');
   const { query: configMapQuery, list: configMapList } = useCoveredList(
     K8s.ResourceClasses.ConfigMap,
-    { namespace }
+    { namespace, cluster }
   );
   const [configMaps, error] = configMapQuery;
   const configMapState = configMapList.state;

@@ -20,7 +20,7 @@ function PodMeshCell({ pod }: { pod: KubeObject }) {
   // react-query dedupes this across every cell in the table.
   const [namespaces] = useCoveredList(K8s.ResourceClasses.Namespace).query;
   const ns = namespaceOf(pod, namespaces);
-  const injectors = useSidecarInjectors();
+  const injectors = useSidecarInjectors(pod.cluster);
   return <MeshBadge state={podMeshState(pod, ns as any, injectors)} />;
 }
 
@@ -33,7 +33,7 @@ function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
   const { query: podQuery } = useCoveredList(K8s.ResourceClasses.Pod);
   const [pods] = podQuery;
   const { clusters, limitFor } = useReadScope();
-  const injectors = useSidecarInjectors();
+  const injectors = useSidecarInjectors(workload.cluster);
 
   const dash = (
     <Typography variant="body2" color="text.disabled">

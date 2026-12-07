@@ -19,7 +19,8 @@ export { resolveL7Coverage } from './l7decision';
  * Headlamp imports, so it can be tested against the failure cases.
  */
 export function useL7Coverage(policy: L7Subject) {
-  const meshStatus = useMeshStatus();
+  // The policy's own cluster: another selected cluster is another mesh.
+  const meshStatus = useMeshStatus(policy.cluster);
   const {
     ambientEnabled,
     ztunnelUnknown,
@@ -30,8 +31,15 @@ export function useL7Coverage(policy: L7Subject) {
     loading,
     istiodListState,
   } = meshStatus;
-  const [namespaces, namespacesError] = useCoveredList(K8s.ResourceClasses.Namespace).query;
-  const { rootNamespace, rootVerified, where, loading: meshConfigLoading } = useMeshConfig();
+  const [namespaces, namespacesError] = useCoveredList(K8s.ResourceClasses.Namespace, {
+    cluster: policy.cluster,
+  }).query;
+  const {
+    rootNamespace,
+    rootVerified,
+    where,
+    loading: meshConfigLoading,
+  } = useMeshConfig(policy.cluster);
   // Only a selector in the confirmed root crosses namespaces, so only then are
   // Pods read, and only the matching ones in the policy's own cluster. Hooks
   // cannot be skipped, so any other policy asks its own namespace for a label
@@ -77,7 +85,7 @@ export function useL7Coverage(policy: L7Subject) {
     ...(targetsServices ? {} : { fieldSelector: NO_OBJECT }),
   });
   // A selector policy is enforced by whichever data plane its namespace uses.
-  const injectors = useSidecarInjectors();
+  const injectors = useSidecarInjectors(policy.cluster);
   const limit = useReadScope().limitFor(policy.cluster);
 
   return resolveL7Coverage(policy, {
