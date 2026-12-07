@@ -656,7 +656,8 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
     targets.some(
       t =>
         !t.name ||
-        (t.namespace !== undefined && t.namespace !== policyNs) ||
+        // istiod treats an empty ref namespace as unset (policyattachment.go).
+        (!!t.namespace && t.namespace !== policyNs) ||
         (t.kind === 'Gateway'
           ? t.group !== undefined && t.group !== 'gateway.networking.k8s.io'
           : t.group !== undefined && !['', 'core'].includes(t.group))
@@ -700,20 +701,20 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
     const gatewayTargets = targets;
     const matched = gateways.filter(g =>
       gatewayTargets.some(
-        t => t.name === g.metadata.name && (t.namespace ?? policyNs) === g.metadata.namespace
+        t => t.name === g.metadata.name && (t.namespace || policyNs) === g.metadata.namespace
       )
     );
     const missingGateways = gatewayTargets.filter(
       t =>
         !matched.some(
-          g => t.name === g.metadata.name && (t.namespace ?? policyNs) === g.metadata.namespace
+          g => t.name === g.metadata.name && (t.namespace || policyNs) === g.metadata.namespace
         )
     );
     if (missingGateways.length > 0) {
       return {
         state: 'dangling',
         requirements,
-        missing: missingGateways.map(t => `${t.namespace ?? policyNs}/${t.name}`),
+        missing: missingGateways.map(t => `${t.namespace || policyNs}/${t.name}`),
         targetKind: 'Gateway',
       };
     }
@@ -755,14 +756,14 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
   const serviceTargets = targets.filter(t => (t.kind ?? 'Service') === 'Service');
   const targetedServices = services.filter(svc =>
     serviceTargets.some(
-      t => t.name === svc.metadata.name && (t.namespace ?? policyNs) === svc.metadata.namespace
+      t => t.name === svc.metadata.name && (t.namespace || policyNs) === svc.metadata.namespace
     )
   );
 
   const missingServices = serviceTargets.filter(
     t =>
       !targetedServices.some(
-        svc => t.name === svc.metadata.name && (t.namespace ?? policyNs) === svc.metadata.namespace
+        svc => t.name === svc.metadata.name && (t.namespace || policyNs) === svc.metadata.namespace
       )
   );
 
@@ -770,7 +771,7 @@ export function resolveL7Coverage(policy: L7Subject, inputs: L7Inputs): L7Covera
     return {
       state: 'dangling',
       requirements,
-      missing: missingServices.map(t => `${t.namespace ?? policyNs}/${t.name}`),
+      missing: missingServices.map(t => `${t.namespace || policyNs}/${t.name}`),
       targetKind: 'Service',
     };
   }

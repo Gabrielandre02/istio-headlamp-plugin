@@ -123,6 +123,8 @@ export function MeshOverview() {
               : status.controlPlaneUnknown
               ? status.managedUnknown
                 ? 'ControlPlaneRevision access denied in istio-system'
+                : status.controlPlaneScoped
+                ? 'No istiod in the namespaces cluster settings allow'
                 : status.controlPlaneDenied
                 ? `Deployment access denied in ${
                     status.controlPlaneForbiddenNamespaces.join(', ') || 'the cluster'

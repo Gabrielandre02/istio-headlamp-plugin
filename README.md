@@ -203,8 +203,9 @@ Every page ends with a **Full spec** section, so nothing in the resource is ever
   namespaces set in a cluster's settings, Headlamp lists only those there, and the counts
   say the settings limit them.
 - **Waypoints**: every `istio-waypoint` Gateway, what it is enrolled for (resolved by
-  scanning `istio.io/use-waypoint` labels across namespaces and Services), attached L7
-  policies, and a warning for waypoints nothing routes through.
+  scanning `istio.io/use-waypoint` labels across namespaces and Services), the L7 policies
+  attached to its Gateway or, from the mesh root namespace, to its GatewayClass, and a
+  warning for waypoints nothing routes through.
 - **L7 enforcement check**: an `AuthorizationPolicy` using HTTP methods, paths, hosts or
   JWT claims is checked against what actually enforces it. Two Istio rules decide this, and
   both are easy to get wrong by hand:

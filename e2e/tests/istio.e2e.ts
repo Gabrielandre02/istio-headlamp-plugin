@@ -172,7 +172,13 @@ test('a dry-run policy is shown without a claimed effect', async ({ page }) => {
 // Remote IP blocks come from X-Forwarded-For, so ztunnel cannot match them.
 test('remoteIpBlocks counts as L7 and blocks nothing at ztunnel', async ({ page }) => {
   await go(page, '/istio/authorizationpolicies');
-  const row = page.getByRole('row').filter({ hasText: 'deny-remote-ip' });
+  // The list shows 15 rows a page, and samples created in the same second have
+  // no fixed order, so search for the row rather than expect it on page one.
+  const main = page.getByRole('main');
+  await main.getByRole('button', { name: 'Show/Hide search' }).click();
+  await main.getByRole('textbox', { name: /search/i }).fill('deny-remote-ip');
+  await expect(main.getByRole('row').filter({ hasText: 'allow-api-only' })).toHaveCount(0);
+  const row = main.getByRole('row').filter({ hasText: 'deny-remote-ip' });
   await expect(row).toContainText('L7');
   const chip = await enforcementChip(page, 'shop/deny-remote-ip');
   await expect(chip).toContainText('L7 — ztunnel blocks nothing');
@@ -372,11 +378,59 @@ test("a Service page lists policies on its waypoint's GatewayClass", async ({ pa
   const section = istioSection(page);
   await section.scrollIntoViewIfNeeded();
   await expect(section.getByRole('link', { name: 'istio-system/e2e-gatewayclass' })).toBeVisible();
+  // The same target outside the mesh root reaches no waypoint.
+  await expect(section).not.toContainText('e2e-gatewayclass-not-root');
 });
 
 test('the waypoints page lists the shop waypoint', async ({ page }) => {
   await go(page, '/istio/waypoints');
   await expect(page.getByRole('link', { name: 'shop-waypoint' }).first()).toBeVisible();
+});
+
+test("the waypoints page lists root policies on the waypoint's GatewayClass", async ({ page }) => {
+  await go(page, '/istio/waypoints');
+  const row = page.getByRole('row').filter({ hasText: 'shop/shop-waypoint' });
+  await expect(
+    row.getByText('istio-system/e2e-gatewayclass (DENY, via GatewayClass)')
+  ).toBeVisible();
+  // The same target outside the mesh root attaches to no waypoint.
+  await expect(row).not.toContainText('e2e-gatewayclass-not-root');
+  await expect(row).not.toContainText('mesh root');
+});
+
+/** Namespaces allowed in this cluster's settings, as Headlamp keeps them, set before the page loads. */
+const withAllowedNamespaces = (page: Page, namespaces: string[]) =>
+  page.addInitScript(
+    ([key, value]) => localStorage.setItem(key, value),
+    [`cluster_settings.${CLUSTER}`, JSON.stringify({ allowedNamespaces: namespaces })]
+  );
+
+// Headlamp then lists only those namespaces. With the root and its istiod
+// among them, nothing is missing, so the class policy stays attached.
+test('the waypoints page keeps class policies when the root and its istiod are listed', async ({
+  page,
+}) => {
+  await withAllowedNamespaces(page, ['shop', 'istio-system']);
+  await go(page, '/istio/waypoints');
+  const row = page.getByRole('row').filter({ hasText: 'shop/shop-waypoint' });
+  await expect(
+    row.getByText('istio-system/e2e-gatewayclass (DENY, via GatewayClass)')
+  ).toBeVisible();
+  await expect(row).not.toContainText('may be incomplete');
+});
+
+// With istio-system left out, Headlamp drops it even from the lists that name
+// it, and they answer in full: istiod and ztunnel go unread, not missing.
+test('settings that hide istio-system leave the mesh unconfirmed, not absent', async ({ page }) => {
+  await withAllowedNamespaces(page, ['shop']);
+  await go(page, '/istio/waypoints');
+  await expect(page.getByText(/Cannot determine whether ambient mode is installed/)).toBeVisible();
+  await expect(page.getByText(/cluster settings leave out/)).toBeVisible();
+  await expect(page.getByText(/does not run ambient mode/)).toHaveCount(0);
+
+  await go(page, '/istio');
+  await expect(page.getByText('No istiod in the namespaces cluster settings allow')).toBeVisible();
+  await expect(page.getByText(/No .*istiod.* Deployment found/)).toHaveCount(0);
 });
 
 test('a Service page shows the Istio config that applies to it', async ({ page }) => {

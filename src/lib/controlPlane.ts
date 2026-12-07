@@ -1,4 +1,5 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
+import { getAllowedNamespaces } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { useMemo } from 'react';
 import { isIncomplete, ListState, listState } from './access';
 import {
@@ -12,6 +13,7 @@ import {
   runningMeshConfigNames,
   stoppedMeshConfigNames,
 } from './controlPlaneParse';
+import { namespacesScoped } from './overviewParse';
 
 export * from './controlPlaneParse';
 
@@ -29,8 +31,13 @@ export function useControlPlaneNamespace(): {
   /** Mesh config ConfigMaps the running istiods in `namespace` read; see `runningMeshConfigNames`. */
   runningMeshConfigs: string[];
   loading: boolean;
-  /** The lookup failed somewhere (403, 5xx, dropped) and found no istiod. */
+  /**
+   * The lookup found no istiod and could have missed one: it failed somewhere
+   * (403, 5xx, dropped), or cluster settings limited it to some namespaces.
+   */
   unknown: boolean;
+  /** Cluster settings limited the lookup to the namespaces they allow. */
+  scoped: boolean;
   /** The lookup was refused with a 403 somewhere. */
   denied: boolean;
   /** `namespace` was found, not the fallback; see `controlPlaneNamespaceKnown`. */
@@ -41,7 +48,10 @@ export function useControlPlaneNamespace(): {
 } {
   const query = K8s.ResourceClasses.Deployment.useList({ labelSelector: ISTIOD_SELECTOR });
   const [istiods] = query;
+  const clusters = K8s.useSelectedClusters();
   const lookup = listState(query);
+  // With allowed namespaces set, Headlamp lists Deployments only there.
+  const scoped = namespacesScoped(query, clusters, getAllowedNamespaces);
 
   return useMemo(() => {
     const errors = query.errors ?? [];
@@ -57,11 +67,12 @@ export function useControlPlaneNamespace(): {
       // Headlamp lists start from placeholder data, so isLoading stays false
       // while a failing request is retried; the list state does not.
       loading: query.isLoading || lookup === 'loading',
-      unknown: !istiodFound && isIncomplete(lookup),
+      unknown: !istiodFound && (isIncomplete(lookup) || (scoped && lookup === 'complete')),
+      scoped,
       denied: forbidden,
-      known: controlPlaneNamespaceKnown(runningIstiodFound, lookup),
+      known: controlPlaneNamespaceKnown(runningIstiodFound, lookup, scoped),
       discovery: lookup,
       forbiddenNamespaces: forbiddenDataPlaneNamespaces(errors),
     };
-  }, [istiods, query.errors, query.isLoading, lookup]);
+  }, [istiods, query.errors, query.isLoading, lookup, scoped]);
 }

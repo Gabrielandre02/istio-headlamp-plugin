@@ -16,6 +16,7 @@ import {
   dataPlaneUnknownReasonText,
   forbiddenDataPlaneNamespaces,
   hasRunningIstiod,
+  hiddenBySettings,
   isIstiod,
   isRunningIstiod,
   istiodDeploymentSummary,
@@ -379,6 +380,12 @@ describe('controlPlaneNamespaceKnown', () => {
     expect(controlPlaneNamespaceKnown(false, 'complete')).toBe(true);
   });
 
+  // Allowed namespaces limit the lookup without failing it.
+  it('does not trust the fallback after a lookup limited by cluster settings', () => {
+    expect(controlPlaneNamespaceKnown(false, 'complete', true)).toBe(false);
+    expect(controlPlaneNamespaceKnown(true, 'complete', true)).toBe(true);
+  });
+
   // A 500 hides an istiod outside istio-system as well as a 403 does.
   it('does not trust the fallback after a failed or pending lookup', () => {
     expect(controlPlaneNamespaceKnown(false, 'unreadable')).toBe(false);
@@ -413,6 +420,8 @@ describe('dataPlaneStatus', () => {
       cniUnknown: true,
       namespaceUnconfirmed: true,
       listFailed: false,
+      namespaceScoped: false,
+      hiddenNamespaces: [],
     });
   });
 
@@ -435,7 +444,48 @@ describe('dataPlaneStatus', () => {
       cniUnknown: false,
       namespaceUnconfirmed: false,
       listFailed: false,
+      namespaceScoped: false,
+      hiddenNamespaces: [],
     });
+  });
+
+  // With allowed namespaces set, Headlamp lists only those, so a lookup that
+  // answered in full may still have skipped istiod's namespace.
+  it('does not trust a lookup limited by cluster settings that found no running istiod', () => {
+    const status = dataPlaneStatus({ ...discovered, discoveryScoped: true });
+    expect(status).toMatchObject({
+      ztunnelUnknown: true,
+      cniUnknown: true,
+      namespaceUnconfirmed: true,
+      namespaceScoped: true,
+    });
+    // A lookup that failed is reported as failed, not as limited by settings.
+    expect(
+      dataPlaneStatus({ ...discovered, discovery: 'partial', discoveryScoped: true })
+    ).toMatchObject({ namespaceUnconfirmed: true, namespaceScoped: false });
+    // A running istiod among the allowed namespaces settles it.
+    const found = dataPlaneStatus({
+      ...discovered,
+      discoveryScoped: true,
+      runningIstiodFound: true,
+    });
+    expect(found).toMatchObject({ ztunnelUnknown: false, namespaceScoped: false });
+  });
+
+  // Headlamp drops a namespace the settings leave out even from a list that
+  // names it, and the list answers in full.
+  it('keeps a missing ztunnel unknown when settings hide a namespace it may sit in', () => {
+    const hidden = dataPlaneStatus({ ...discovered, hiddenNamespaces: ['istio-system'] });
+    expect(hidden).toMatchObject({
+      ztunnelUnknown: true,
+      cniUnknown: true,
+      namespaceUnconfirmed: false,
+      hiddenNamespaces: ['istio-system'],
+    });
+    expect(
+      dataPlaneStatus({ ...discovered, hiddenNamespaces: ['istio-system'], ztunnelFound: true })
+        .ztunnelUnknown
+    ).toBe(false);
   });
 
   // istio-system wins discovery whenever istiod runs there, so finding one in
@@ -519,6 +569,29 @@ describe('dataPlaneUnknownReasons', () => {
       'the namespace istiod runs in could not be found (the cluster-wide Deployment list failed), so DaemonSets were looked for only in istio-system, kube-system',
     ]);
     expect(dataPlaneUnknownDetail(undiscovered)).toBe('istiod namespace not found');
+  });
+
+  // Settings that hide a namespace while istiod was found: only that is said.
+  it('names hidden namespaces on their own', () => {
+    expect(
+      dataPlaneUnknownReasonText({ ...gap, dataPlaneHiddenNamespaces: ['kube-system'] })
+    ).toEqual(['cluster settings leave out kube-system']);
+  });
+
+  it('says when cluster settings kept the lookup from istiod or hide a namespace', () => {
+    const scoped = {
+      ...gap,
+      dataPlaneNamespaceUnconfirmed: true,
+      dataPlaneNamespaceScoped: true,
+      dataPlaneHiddenNamespaces: ['istio-system', 'kube-system'],
+    };
+    expect(dataPlaneUnknownReasonText(scoped)).toEqual([
+      'no running istiod is in the namespaces cluster settings allow, so the namespace it runs in is not known',
+      'cluster settings leave out istio-system, kube-system',
+    ]);
+    expect(dataPlaneUnknownDetail(scoped)).toBe(
+      'istiod namespace not found; hidden by cluster settings: istio-system, kube-system'
+    );
   });
 
   it('names the namespaces that refused the DaemonSet list', () => {
@@ -943,5 +1016,22 @@ describe('istiodVersion', () => {
     ).toEqual(['1.30.9', '1.31.5']);
     expect(istiodVersions([revision('istio/pilot:1.29.8', 0)])).toEqual(['1.29.8']);
     expect(istiodVersions([])).toEqual([]);
+  });
+});
+
+describe('hiddenBySettings', () => {
+  const allowed: Record<string, string[]> = { a: ['shop'], b: [] };
+  const allowedFor = (cluster: string) => allowed[cluster] ?? [];
+
+  it('names the namespaces a cluster with allowed namespaces leaves out', () => {
+    expect(hiddenBySettings(['istio-system', 'shop'], ['a'], allowedFor)).toEqual(['istio-system']);
+  });
+
+  it('hides nothing in a cluster without allowed namespaces', () => {
+    expect(hiddenBySettings(['istio-system'], ['b'], allowedFor)).toEqual([]);
+  });
+
+  it('counts a namespace hidden in any selected cluster', () => {
+    expect(hiddenBySettings(['istio-system'], ['a', 'b'], allowedFor)).toEqual(['istio-system']);
   });
 });

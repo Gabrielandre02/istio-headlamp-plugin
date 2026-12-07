@@ -1,5 +1,5 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
-import { KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
+import { getAllowedNamespaces, KubeObject } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { useMemo } from 'react';
 import { clustersPending, ListState, listState } from './access';
 import {
@@ -9,6 +9,7 @@ import {
   dataPlaneStatus,
   forbiddenDataPlaneNamespaces,
   hasRunningIstiod,
+  hiddenBySettings,
   isIstiod,
   ManagedControlPlane,
   managedControlPlanes,
@@ -138,6 +139,8 @@ export interface MeshStatus {
   controlPlaneUnknown: boolean;
   /** A Deployment lookup was refused with a 403, rather than only failing. */
   controlPlaneDenied: boolean;
+  /** Cluster settings limited the istiod lookup to some namespaces, and it found none. */
+  controlPlaneScoped: boolean;
   /** The Deployments were readable; only ControlPlaneRevision access was denied. */
   managedUnknown: boolean;
   /** Namespaces where a namespaced control-plane query was forbidden. */
@@ -160,6 +163,10 @@ export interface MeshStatus {
   dataPlaneListFailed: boolean;
   /** Namespaces where this account could not list DaemonSets. */
   dataPlaneForbiddenNamespaces: string[];
+  /** The control-plane namespace was not found because cluster settings limited the lookup. */
+  dataPlaneNamespaceScoped: boolean;
+  /** Of `dataPlaneNamespaces`, those that cluster settings leave out. */
+  dataPlaneHiddenNamespaces: string[];
   /** Whether DaemonSet queries, or the namespace they need, are still pending. */
   dataPlaneLoading: boolean;
   loading: boolean;
@@ -174,6 +181,7 @@ export interface MeshStatus {
  */
 export function useMeshStatus(): MeshStatus {
   const controlPlane = useControlPlaneNamespace();
+  const clusters = K8s.useSelectedClusters();
   // Keyed by value: the list is rebuilt whenever the lookup refreshes.
   const istiodNamespacesKey = controlPlane.istiodNamespaces.join(',');
   const dataPlane = useMemo(
@@ -209,6 +217,10 @@ export function useMeshStatus(): MeshStatus {
   const istiodListState = listState(deploymentQuery);
   const daemonSetListState = listState(daemonSetQuery);
 
+  // Headlamp drops these from the DaemonSet list, which still answers in full.
+  // Keyed by value: the selected clusters come back as a new array each render.
+  const hiddenKey = hiddenBySettings(dataPlane, clusters, getAllowedNamespaces).join(',');
+
   return useMemo(() => {
     const istiod = (deployments ?? []).filter(isIstiod);
     const managed = managedControlPlanes(revisions.map(r => r.jsonData));
@@ -234,6 +246,8 @@ export function useMeshStatus(): MeshStatus {
       daemonSetErrors,
       ztunnelFound: Boolean(ztunnel),
       cniFound: Boolean(cni),
+      discoveryScoped: controlPlane.scoped,
+      hiddenNamespaces: hiddenKey ? hiddenKey.split(',') : [],
     });
 
     const waypoints = (gateways ?? []).filter(
@@ -248,6 +262,10 @@ export function useMeshStatus(): MeshStatus {
       istiodListState,
       controlPlaneUnknown: controlPlaneState.unknown,
       controlPlaneDenied: controlPlaneState.denied,
+      // A lookup that failed says so, whatever the settings: only one that
+      // answered in full was limited by them alone.
+      controlPlaneScoped:
+        controlPlane.scoped && controlPlane.unknown && controlPlane.discovery === 'complete',
       managedUnknown: controlPlaneState.managedUnknown,
       controlPlaneForbiddenNamespaces: [
         ...new Set([
@@ -269,6 +287,8 @@ export function useMeshStatus(): MeshStatus {
       dataPlaneNamespaceUnconfirmed: dataPlaneState.namespaceUnconfirmed,
       dataPlaneListFailed: dataPlaneState.listFailed,
       dataPlaneForbiddenNamespaces: forbiddenDataPlaneNamespaces(daemonSetErrors),
+      dataPlaneNamespaceScoped: dataPlaneState.namespaceScoped,
+      dataPlaneHiddenNamespaces: dataPlaneState.hiddenNamespaces,
       dataPlaneLoading: dataPlaneState.loading,
       loading:
         controlPlane.loading ||
@@ -293,6 +313,7 @@ export function useMeshStatus(): MeshStatus {
     gatewayQuery.isLoading,
     gatewayListState,
     istiodListState,
+    hiddenKey,
   ]);
 }
 

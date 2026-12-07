@@ -200,13 +200,34 @@ export function stoppedMeshConfigNames(
  * running istiod was found (`isRunningIstiod`), or the lookup answered
  * everywhere and found none. A lookup that failed, with a 403 or a 500 alike,
  * may have missed an istiod outside `istio-system`, and one scaled to zero
- * there does not show where the live control plane runs.
+ * there does not show where the live control plane runs. Nor does a lookup
+ * that cluster settings limited to some namespaces (`scoped`): it answers in
+ * full without reading the others.
  */
 export function controlPlaneNamespaceKnown(
   runningIstiodFound: boolean,
-  lookup: ListState
+  lookup: ListState,
+  scoped = false
 ): boolean {
-  return runningIstiodFound || lookup === 'complete';
+  return runningIstiodFound || (lookup === 'complete' && !scoped);
+}
+
+/**
+ * The namespaces of `namespaces` that cluster settings leave out in some
+ * selected cluster. Headlamp drops them even from a list that names them
+ * (`makeListRequests`), and the list still answers in full.
+ */
+export function hiddenBySettings(
+  namespaces: readonly string[],
+  clusters: readonly string[],
+  allowedFor: (cluster: string) => readonly string[]
+): string[] {
+  return namespaces.filter(ns =>
+    clusters.some(cluster => {
+      const allowed = allowedFor(cluster);
+      return allowed.length > 0 && !allowed.includes(ns);
+    })
+  );
 }
 
 /**
@@ -251,6 +272,10 @@ export function dataPlaneResourceUnknown(
 export interface DataPlaneInputs {
   /** The cluster-wide istiod lookup that picks the control-plane namespace. */
   discovery: ListState;
+  /** Cluster settings limited that lookup to some namespaces. */
+  discoveryScoped?: boolean;
+  /** Namespaces to search that cluster settings leave out (`hiddenBySettings`). */
+  hiddenNamespaces?: string[];
   /**
    * A running istiod (`isRunningIstiod`) was found, by that lookup or in the
    * Deployment list of the namespace it settled on. With the lookup
@@ -281,6 +306,10 @@ export interface DataPlaneStatus {
   namespaceUnconfirmed: boolean;
   /** Listing DaemonSets failed in at least one of the namespaces searched. */
   listFailed: boolean;
+  /** The namespace was not found because cluster settings limited the lookup. */
+  namespaceScoped: boolean;
+  /** Namespaces searched that cluster settings left out. */
+  hiddenNamespaces: string[];
 }
 
 /**
@@ -290,7 +319,12 @@ export interface DataPlaneStatus {
  * namespaces answered. A DaemonSet that was found is found either way.
  */
 export function dataPlaneStatus(inputs: DataPlaneInputs): DataPlaneStatus {
-  const namespaceKnown = controlPlaneNamespaceKnown(inputs.runningIstiodFound, inputs.discovery);
+  const namespaceKnown = controlPlaneNamespaceKnown(
+    inputs.runningIstiodFound,
+    inputs.discovery,
+    inputs.discoveryScoped
+  );
+  const hidden = inputs.hiddenNamespaces ?? [];
   // Until the lookup answers the fallback is being searched, and an empty
   // answer there would flash "unknown" before the real namespace is read.
   const namespacePending =
@@ -298,13 +332,17 @@ export function dataPlaneStatus(inputs: DataPlaneInputs): DataPlaneStatus {
   const loading = inputs.daemonSetsLoading || namespacePending;
   const unknown = (found: boolean) =>
     !loading &&
-    (dataPlaneResourceUnknown(inputs.daemonSetErrors, found) || (!found && !namespaceKnown));
+    (dataPlaneResourceUnknown(inputs.daemonSetErrors, found) ||
+      (!found && (!namespaceKnown || hidden.length > 0)));
   return {
     loading,
     ztunnelUnknown: unknown(inputs.ztunnelFound),
     cniUnknown: unknown(inputs.cniFound),
     namespaceUnconfirmed: !namespaceKnown,
     listFailed: dataPlaneResourceUnknown(inputs.daemonSetErrors, false),
+    namespaceScoped:
+      !namespaceKnown && Boolean(inputs.discoveryScoped) && inputs.discovery === 'complete',
+    hiddenNamespaces: hidden,
   };
 }
 
@@ -316,6 +354,10 @@ export interface DataPlaneGap {
   dataPlaneNamespaces: string[];
   /** Those of them that refused the list. */
   dataPlaneForbiddenNamespaces: string[];
+  /** The namespace istiod runs in was not found because cluster settings limited the lookup. */
+  dataPlaneNamespaceScoped?: boolean;
+  /** Those of them that cluster settings leave out. */
+  dataPlaneHiddenNamespaces?: string[];
 }
 
 /** One cause, with the namespaces it names kept apart so a page can set them as code. */
@@ -342,9 +384,15 @@ export function dataPlaneUnknownReasons(gap: DataPlaneGap): DataPlaneUnknownReas
   }
   if (gap.dataPlaneNamespaceUnconfirmed) {
     reasons.push({
-      text: 'the namespace istiod runs in could not be found (the cluster-wide Deployment list failed), so DaemonSets were looked for only in ',
-      namespaces: gap.dataPlaneNamespaces,
+      text: gap.dataPlaneNamespaceScoped
+        ? 'no running istiod is in the namespaces cluster settings allow, so the namespace it runs in is not known'
+        : 'the namespace istiod runs in could not be found (the cluster-wide Deployment list failed), so DaemonSets were looked for only in ',
+      namespaces: gap.dataPlaneNamespaceScoped ? [] : gap.dataPlaneNamespaces,
     });
+  }
+  const hidden = gap.dataPlaneHiddenNamespaces ?? [];
+  if (hidden.length > 0) {
+    reasons.push({ text: 'cluster settings leave out ', namespaces: hidden });
   }
   return reasons;
 }
@@ -363,6 +411,9 @@ export function dataPlaneUnknownDetail(gap: DataPlaneGap): string {
         : 'DaemonSet listing failed'
       : '',
     gap.dataPlaneNamespaceUnconfirmed ? 'istiod namespace not found' : '',
+    gap.dataPlaneHiddenNamespaces?.length
+      ? `hidden by cluster settings: ${gap.dataPlaneHiddenNamespaces.join(', ')}`
+      : '',
   ]
     .filter(Boolean)
     .join('; ');

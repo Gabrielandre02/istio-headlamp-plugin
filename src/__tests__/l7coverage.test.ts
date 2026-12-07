@@ -219,6 +219,21 @@ describe('resolveL7Coverage', () => {
     });
   });
 
+  // istiod treats an empty ref namespace as unset, as the Waypoints and Service
+  // pages do; the CRD allows only that or nothing.
+  it('reads an empty targetRef namespace as the policy namespace', () => {
+    for (const ref of [
+      { kind: 'Service', name: 'reviews' },
+      { kind: 'Gateway', name: 'shop-waypoint' },
+    ]) {
+      const unset = resolveL7Coverage(policy({ targetRefs: [ref] }), READY);
+      expect(unset.state).not.toBe('unknown');
+      expect(resolveL7Coverage(policy({ targetRefs: [{ ...ref, namespace: '' }] }), READY)).toEqual(
+        unset
+      );
+    }
+  });
+
   /* --------------------------- attachment is king --------------------------- */
 
   // A waypoint only enforces what a targetRef attaches to it. Reading the

@@ -16,6 +16,7 @@
  */
 import { hasProgrammedAddress } from './l7decision';
 import { WAYPOINT_FOR } from './labels';
+import { waypointRefMatch } from './waypointPolicies';
 
 export interface PolicyLike {
   metadata: { namespace?: string };
@@ -39,25 +40,13 @@ export function policiesForService<P extends PolicyLike>(policies: P[], svc: Ser
     }
     if (p.attachmentKind !== 'targetRef') return false;
     return p.targetRefs.some(r => {
-      const refNs = r.namespace ?? policyNs;
       const kind = r.kind ?? 'Service';
-      if (kind === 'Service') return r.name === svc.name && refNs === svc.namespace;
-      if (kind === 'Gateway' && svc.waypoint) {
-        return (
-          r.name === svc.waypoint.name &&
-          refNs === svc.waypoint.namespace &&
-          (r.group === undefined || r.group === 'gateway.networking.k8s.io')
-        );
-      }
-      if (kind === 'GatewayClass' && svc.waypoint?.gatewayClassName) {
-        return (
-          policyNs === svc.rootNamespace &&
-          r.group === 'gateway.networking.k8s.io' &&
-          r.namespace === undefined &&
-          r.name === svc.waypoint.gatewayClassName
-        );
-      }
-      return false;
+      // istiod matches a Service ref from the Service's own namespace and does not
+      // read the ref's namespace, which the CRD keeps empty.
+      if (kind === 'Service') return r.name === svc.name && policyNs === svc.namespace;
+      if (!svc.waypoint) return false;
+      const match = waypointRefMatch(r, policyNs, svc.waypoint);
+      return match === 'gateway' || (match === 'gateway-class' && policyNs === svc.rootNamespace);
     });
   });
 }

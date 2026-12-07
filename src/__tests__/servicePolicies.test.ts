@@ -54,6 +54,24 @@ describe('policiesForService', () => {
     expect(policiesForService([otherClass, local], REVIEWS)).toEqual([]);
   });
 
+  it('takes a waypoint policy only from the waypoint namespace, as istiod does', () => {
+    // A ref may not name another namespace; istiod skips it rather than follow it.
+    const fromElsewhere = ap('legacy', 'targetRef', [
+      { kind: 'Gateway', name: 'shop-waypoint', namespace: 'shop' },
+    ]);
+    const emptyNamespace = ap('shop', 'targetRef', [
+      { kind: 'Gateway', name: 'shop-waypoint', namespace: '' },
+    ]);
+    expect(policiesForService([fromElsewhere, emptyNamespace], REVIEWS)).toEqual([emptyNamespace]);
+  });
+
+  it('skips a root GatewayClass policy while the root is not confirmed', () => {
+    const p = ap('istio-system', 'targetRef', [
+      { group: 'gateway.networking.k8s.io', kind: 'GatewayClass', name: 'istio-waypoint' },
+    ]);
+    expect(policiesForService([p], { ...REVIEWS, rootNamespace: '' })).toEqual([]);
+  });
+
   it('includes namespace-wide and mesh-wide policies', () => {
     const local = ap('shop', 'namespace');
     const mesh = ap('istio-system', 'namespace');
@@ -64,6 +82,11 @@ describe('policiesForService', () => {
   it('honours a custom root namespace', () => {
     const mesh = ap('mesh-root', 'namespace');
     expect(policiesForService([mesh], { ...REVIEWS, rootNamespace: 'mesh-root' })).toEqual([mesh]);
+  });
+
+  it('matches a Service ref with an empty namespace, as istiod does', () => {
+    const p = ap('shop', 'targetRef', [{ kind: 'Service', name: 'reviews', namespace: '' }]);
+    expect(policiesForService([p], REVIEWS)).toEqual([p]);
   });
 
   it('does not match a same-named Service in another namespace', () => {

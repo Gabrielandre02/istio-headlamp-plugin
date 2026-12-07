@@ -323,6 +323,18 @@ spec:
   rules:
     - to: [{operation: {paths: ["/e2e-gatewayclass-probe"]}}]
 ---
+# The same class target outside the mesh root: istiod attaches it to no waypoint.
+# AUDIT, so it only logs even on a cluster whose root is this namespace.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: {name: e2e-gatewayclass-not-root, namespace: e2e-dual-dataplane}
+spec:
+  targetRefs:
+    - {kind: GatewayClass, group: gateway.networking.k8s.io, name: istio-waypoint}
+  action: AUDIT
+  rules:
+    - to: [{operation: {paths: ["/e2e-gatewayclass-probe"]}}]
+---
 # Two namespace-wide PeerAuthentications: Istio keeps the older one, and one
 # created in the same second goes by name, so e2e-pa-a is in effect either way.
 # The namespace runs no Pods.

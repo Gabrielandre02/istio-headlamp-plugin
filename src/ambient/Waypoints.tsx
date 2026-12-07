@@ -1,13 +1,26 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { Link, SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
+import { getAllowedNamespaces } from '@kinvolk/headlamp-plugin/lib/k8s/cluster';
 import { Alert, Box, Chip, Typography } from '@mui/material';
 import { useMemo } from 'react';
 import { ChipList } from '../components/common/SpecSection';
 import { Mono, SpecTable } from '../components/detail/Table';
 import { isIncomplete, ListState, listState } from '../lib/access';
+import { hasRunningIstiod } from '../lib/controlPlaneParse';
 import { useMeshStatus } from '../lib/detect';
 import { USE_WAYPOINT, WAYPOINT_FOR } from '../lib/labels';
 import { resolveWaypoint } from '../lib/mesh';
+import { useMeshConfig } from '../lib/meshConfig';
+import { namespacesScoped } from '../lib/overviewParse';
+import { meshRoot } from '../lib/policyScope';
+import {
+  policiesForWaypoint,
+  policyListReaches,
+  RootContext,
+  rootUnknownReason,
+  WaypointPolicies,
+  waypointRoot,
+} from '../lib/waypointPolicies';
 import { AuthorizationPolicy } from '../resources/security';
 import { DataPlaneUnknownReasons, WaypointSection, waypointsEmptyText } from './Overview';
 
@@ -18,10 +31,13 @@ import { DataPlaneUnknownReasons, WaypointSection, waypointsEmptyText } from './
 function Coverage({
   items,
   state,
+  why = 'not readable',
   children,
 }: {
   items: unknown[];
   state: ListState;
+  /** Why an incomplete list is incomplete. */
+  why?: string;
   /** Renders the items when there are any. */
   children: React.ReactNode;
 }) {
@@ -29,7 +45,7 @@ function Coverage({
   if (items.length === 0) {
     return (
       <Typography component="span" variant="body2" color="text.disabled">
-        {state === 'loading' ? 'loading…' : incomplete ? 'unknown — not readable' : 'none'}
+        {state === 'loading' ? 'loading…' : incomplete ? `unknown — ${why}` : 'none'}
       </Typography>
     );
   }
@@ -38,10 +54,67 @@ function Coverage({
       {children}
       {incomplete && (
         <Typography variant="caption" color="text.secondary">
-          may be incomplete — some not readable
+          may be incomplete — {why === 'not readable' ? 'some not readable' : why}
         </Typography>
       )}
     </Box>
+  );
+}
+
+/**
+ * The policies attached to a waypoint. Those on its GatewayClass whose namespace
+ * may not be the mesh root are listed apart, so an unknown root neither hides
+ * them nor counts them as attached.
+ */
+function PolicyCoverage({
+  found,
+  state,
+  reaches,
+  root,
+}: {
+  found: WaypointPolicies<AuthorizationPolicy>;
+  state: ListState;
+  /** False when cluster settings keep the list from reading every namespace it needs. */
+  reaches: boolean;
+  /** Why the root is not known, when it is not. */
+  root: string;
+}) {
+  const { attached, unconfirmed } = found;
+  // A list that answered in full is still short when the settings left out
+  // the waypoint's namespace or the mesh root.
+  const limited = !reaches && state === 'complete';
+  if (attached.length === 0 && unconfirmed.length === 0 && state === 'complete' && !limited) {
+    return <Chip size="small" label="none" variant="outlined" />;
+  }
+  const name = (p: AuthorizationPolicy) => `${p.metadata.namespace}/${p.metadata.name}`;
+  return (
+    <Coverage
+      items={[...attached, ...unconfirmed]}
+      state={limited ? 'partial' : state}
+      why={
+        limited
+          ? "cluster settings may leave out the waypoint's namespace or the mesh root"
+          : undefined
+      }
+    >
+      {attached.map(({ policy, viaClass }) => (
+        <Mono key={policy.metadata.uid}>
+          {name(policy)} ({policy.action}
+          {viaClass ? ', via GatewayClass' : ''})
+        </Mono>
+      ))}
+      {unconfirmed.map(policy => (
+        <Mono key={policy.metadata.uid}>
+          {name(policy)} ({policy.action}, via GatewayClass, if {policy.metadata.namespace} is the
+          mesh root)
+        </Mono>
+      ))}
+      {unconfirmed.length > 0 && (
+        <Typography variant="caption" color="text.secondary">
+          A GatewayClass policy applies only from the mesh root namespace, which {root}.
+        </Typography>
+      )}
+    </Coverage>
   );
 }
 
@@ -65,16 +138,32 @@ export function WaypointsPage() {
   const nsQuery = K8s.ResourceClasses.Namespace.useList();
   const svcQuery = K8s.ResourceClasses.Service.useList();
   const apQuery = AuthorizationPolicy.useList();
+  const clusters = K8s.useSelectedClusters();
   const [namespaces] = nsQuery;
   const [services] = svcQuery;
   const [policies] = apQuery;
   // A refused list comes back empty; reading that as "nothing enrolled" or "no
-  // policies" is a claim the data does not support.
+  // policies" is a claim the data does not support. Nor is one cluster's
+  // answer while another selected cluster has yet to answer.
   const states = {
-    namespaces: listState(nsQuery),
-    services: listState(svcQuery),
-    policies: listState(apQuery),
+    namespaces: listState(nsQuery, clusters),
+    services: listState(svcQuery, clusters),
+    policies: listState(apQuery, clusters),
   };
+  // With allowed namespaces set, Headlamp lists only those, so a policy or an
+  // istiod elsewhere is never read.
+  const scoped = namespacesScoped(nsQuery, clusters, getAllowedNamespaces);
+  // A GatewayClass policy attaches only from the mesh root.
+  const configRoot = meshRoot(useMeshConfig());
+  const rootContext: RootContext = {
+    clusters: clusters.length,
+    discoveryLimited: scoped && !hasRunningIstiod(status.istiod),
+  };
+  const root = waypointRoot(configRoot, rootContext);
+  const listed =
+    states.namespaces === 'complete'
+      ? (namespaces ?? []).map(n => ({ name: n.metadata.name, cluster: n.cluster }))
+      : null;
 
   const coverage = useMemo(() => {
     const map = new Map<string, Coverage>();
@@ -107,18 +196,6 @@ export function WaypointsPage() {
 
     return map;
   }, [namespaces, services]);
-
-  const policiesByWaypoint = useMemo(() => {
-    const map = new Map<string, AuthorizationPolicy[]>();
-    (policies ?? []).forEach(p => {
-      p.targetRefs.forEach(ref => {
-        if (ref.kind !== 'Gateway' || !ref.name) return;
-        const k = `${ref.namespace ?? p.metadata.namespace}/${ref.name}`;
-        map.set(k, [...(map.get(k) ?? []), p]);
-      });
-    });
-    return map;
-  }, [policies]);
 
   if (loading || ztunnelUnknown) {
     return (
@@ -153,7 +230,21 @@ export function WaypointsPage() {
     return {
       waypoint: w,
       coverage: coverage.get(k) ?? { waypointKey: k, services: [], namespaces: [] },
-      policies: policiesByWaypoint.get(k) ?? [],
+      policies: policiesForWaypoint(
+        policies ?? [],
+        {
+          name: w.metadata.name,
+          namespace: w.metadata.namespace,
+          gatewayClassName: w.jsonData?.spec?.gatewayClassName,
+          cluster: w.cluster,
+        },
+        root
+      ),
+      policiesReach: policyListReaches(
+        { namespace: w.metadata.namespace, cluster: w.cluster },
+        root,
+        scoped ? { listed } : null
+      ),
     };
   });
 
@@ -230,18 +321,14 @@ export function WaypointsPage() {
             },
             {
               label: 'L7 policies attached',
-              render: r =>
-                r.policies.length === 0 && states.policies === 'complete' ? (
-                  <Chip size="small" label="none" variant="outlined" />
-                ) : (
-                  <Coverage items={r.policies} state={states.policies}>
-                    {r.policies.map(p => (
-                      <Mono key={p.metadata.uid}>
-                        {p.metadata.namespace}/{p.metadata.name} ({p.action})
-                      </Mono>
-                    ))}
-                  </Coverage>
-                ),
+              render: r => (
+                <PolicyCoverage
+                  found={r.policies}
+                  state={states.policies}
+                  reaches={r.policiesReach}
+                  root={rootUnknownReason(configRoot, rootContext)}
+                />
+              ),
             },
           ]}
         />
