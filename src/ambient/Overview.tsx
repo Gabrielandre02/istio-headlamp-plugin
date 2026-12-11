@@ -43,13 +43,34 @@ import { ClassesFor, gatewayLabel, waypointHandlesText } from '../lib/waypointCl
 /**
  * Mesh Overview: the page that answers "what kind of mesh is this, and is it healthy"
  * before you go looking at individual resources.
+ *
+ * Each selected cluster runs its own mesh, with its own control-plane
+ * namespace, so each gets its own overview.
  */
 export function MeshOverview() {
-  const status = useMeshStatus();
+  const clusters = K8s.useSelectedClusters();
+  const multi = clusters.length > 1;
+  return (
+    <>
+      <SectionHeader title="Istio mesh overview" />
+      {(multi ? clusters : [undefined]).map(cluster => (
+        <Fragment key={cluster ?? ''}>
+          {multi && <SectionHeader title={cluster} />}
+          <ClusterOverview cluster={cluster} />
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+function ClusterOverview({ cluster }: { cluster?: string }) {
+  const status = useMeshStatus(cluster);
   const waypoints = useWaypoints(status.gateways);
-  const { crds, state: crdState, pending: crdPending } = useIstioCrds();
+  const { crds, state: crdState, pending: crdPending } = useIstioCrds(cluster);
   const crdCoverage: Coverage = { state: crdState, pending: crdPending };
-  const { query: nsQuery, list: nsList } = useCoveredList(K8s.ResourceClasses.Namespace);
+  const { query: nsQuery, list: nsList } = useCoveredList(K8s.ResourceClasses.Namespace, {
+    cluster,
+  });
   const [namespaces] = nsQuery;
   // A refused or pending list comes back empty; only an answered one says
   // that no namespace is enrolled or that no Istio CRD is installed.
@@ -61,7 +82,7 @@ export function MeshOverview() {
     scoped: nsList.limited,
     missing: nsList.missingNamespaces,
   };
-  const injectors = useSidecarInjectors(undefined, { podReasons: true });
+  const injectors = useSidecarInjectors(cluster, { podReasons: true });
 
   const enrolment = useMemo(() => {
     const rows = (namespaces ?? []).map(ns => ({
@@ -112,8 +133,6 @@ export function MeshOverview() {
     // Headlamp's own pages get their breathing room from the layout; a plugin
     // route renders bare, so the last section sat flush against the bottom edge.
     <Box sx={{ pb: 6 }}>
-      <SectionHeader title="Istio mesh overview" />
-
       <Box
         sx={{
           display: 'grid',

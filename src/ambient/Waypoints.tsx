@@ -1,7 +1,7 @@
 import { K8s } from '@kinvolk/headlamp-plugin/lib';
-import { Link, SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
+import { Link, SectionBox, SectionHeader } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Alert, Box, Chip, Typography } from '@mui/material';
-import { useMemo } from 'react';
+import { Fragment, useMemo } from 'react';
 import { ChipList } from '../components/common/SpecSection';
 import { Mono, SpecTable } from '../components/detail/Table';
 import { isIncomplete } from '../lib/access';
@@ -122,9 +122,27 @@ function PolicyCoverage({
  * to answer "what does this waypoint handle" is to scan Services and Namespaces
  * and resolve each one back. That reverse lookup is exactly what is tedious to
  * do with kubectl, so it belongs in the UI.
+ *
+ * Each selected cluster runs its own mesh, so each gets its own page: its own
+ * control plane, and list states that another cluster's 403 cannot change.
  */
 export function WaypointsPage() {
-  const status = useMeshStatus();
+  const clusters = K8s.useSelectedClusters();
+  if (clusters.length <= 1) return <ClusterWaypoints />;
+  return (
+    <>
+      {clusters.map(cluster => (
+        <Fragment key={cluster}>
+          <SectionHeader title={cluster} />
+          <ClusterWaypoints cluster={cluster} />
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+function ClusterWaypoints({ cluster }: { cluster?: string }) {
+  const status = useMeshStatus(cluster);
   const { gateways, ambientEnabled, ztunnelUnknown, loading, gatewayListBySettings } = status;
   const {
     waypoints,
@@ -134,9 +152,9 @@ export function WaypointsPage() {
     loading: classesLoading,
   } = useWaypoints(gateways);
   const gatewayListState = waypointListState(status.gatewayListState, classesLoading);
-  const ns = useCoveredList(K8s.ResourceClasses.Namespace);
-  const svc = useCoveredList(K8s.ResourceClasses.Service);
-  const { query: apQuery } = useCoveredList(AuthorizationPolicy);
+  const ns = useCoveredList(K8s.ResourceClasses.Namespace, { cluster });
+  const svc = useCoveredList(K8s.ResourceClasses.Service, { cluster });
+  const { query: apQuery } = useCoveredList(AuthorizationPolicy, { cluster });
   const [namespaces] = ns.query;
   const [services] = svc.query;
   const [policies] = apQuery;
@@ -144,10 +162,12 @@ export function WaypointsPage() {
   // policies" is a claim the data does not support. Nor is one cluster's
   // answer while another selected cluster has yet to answer.
   // Nor is a list that cluster settings kept from namespaces it needs.
-  const { clusters, limitFor } = useReadScope();
+  const readScope = useReadScope();
+  const clusters = cluster ? [cluster] : readScope.clusters;
+  const { limitFor } = readScope;
   const states = { namespaces: ns.list, services: svc.list };
   // A GatewayClass policy attaches only from the mesh root.
-  const meshConfig = useMeshConfig();
+  const meshConfig = useMeshConfig(cluster);
   const configRoot = meshRoot(meshConfig);
   const rootContext: RootContext = {
     clusters: clusters.length,
