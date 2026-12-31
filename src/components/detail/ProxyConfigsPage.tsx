@@ -1,5 +1,7 @@
+import { K8s } from '@kinvolk/headlamp-plugin/lib';
 import { SectionBox, SectionHeader } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Alert, Box, Typography } from '@mui/material';
+import { Fragment } from 'react';
 import type { IstiodWhere } from '../../lib/controlPlaneParse';
 import { isForbidden, useMeshConfig } from '../../lib/meshConfig';
 import { meshDefaultMissingText, meshDefaultScopeText } from '../../lib/meshConfigParse';
@@ -20,6 +22,26 @@ import { Mono } from './Table';
  * with.
  */
 export function ProxyConfigsPage() {
+  const clusters = K8s.useSelectedClusters();
+  const multi = clusters.length > 1;
+  return (
+    <Box sx={{ pb: 6 }}>
+      <SectionHeader title="Proxy configuration" />
+
+      {/* Each cluster's istiod reads its own mesh config. */}
+      {(multi ? clusters : [undefined]).map(cluster => (
+        <Fragment key={cluster ?? ''}>
+          {multi && <SectionHeader title={cluster} />}
+          <ClusterMeshDefault cluster={cluster} />
+        </Fragment>
+      ))}
+
+      <ProxyConfigOverrides />
+    </Box>
+  );
+}
+
+function ClusterMeshDefault({ cluster }: { cluster?: string }) {
   const {
     defaultConfig,
     sourceName,
@@ -32,28 +54,22 @@ export function ProxyConfigsPage() {
     sharesMeshConfig,
     managed,
     elsewhere,
-  } = useMeshConfig();
+  } = useMeshConfig(cluster);
 
   return (
-    <Box sx={{ pb: 6 }}>
-      <SectionHeader title="Proxy configuration" />
-
-      <MeshDefaultSection
-        defaultConfig={defaultConfig}
-        sourceName={sourceName}
-        namespace={namespace}
-        loading={configLoading}
-        error={error}
-        bySettings={configMapsBySettings}
-        where={where}
-        runningMeshConfigs={runningMeshConfigs}
-        sharesMeshConfig={sharesMeshConfig}
-        managed={managed}
-        elsewhere={elsewhere}
-      />
-
-      <ProxyConfigOverrides />
-    </Box>
+    <MeshDefaultSection
+      defaultConfig={defaultConfig}
+      sourceName={sourceName}
+      namespace={namespace}
+      loading={configLoading}
+      error={error}
+      bySettings={configMapsBySettings}
+      where={where}
+      runningMeshConfigs={runningMeshConfigs}
+      sharesMeshConfig={sharesMeshConfig}
+      managed={managed}
+      elsewhere={elsewhere}
+    />
   );
 }
 
