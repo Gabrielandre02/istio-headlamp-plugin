@@ -109,6 +109,25 @@ export function useSharedZtunnelPresence(
   };
 }
 
+/**
+ * The ztunnel presence of `cluster` as the rows that need it have read it,
+ * without reading it here: `checking` until one of them does.
+ */
+export function useReadZtunnelPresence(cluster: string | undefined): ZtunnelPresence {
+  const key = cluster ?? '';
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      const { listeners } = entryOf(key);
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    [key]
+  );
+  return useSyncExternalStore(subscribe, () => (entries.get(key)?.snapshot ?? NONE).value);
+}
+
 function ZtunnelProbe({ cluster }: { cluster?: string }) {
   const presence = useZtunnelPresence(cluster);
   useLayoutEffect(() => {

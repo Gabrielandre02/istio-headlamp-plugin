@@ -190,6 +190,7 @@ describe('Mesh sort', () => {
     lists.Pod = [];
     lists.ReplicaSet = [];
     scope.clusters = ['a'];
+    ztunnel.mockImplementation(() => 'missing');
     resetSharedZtunnelPresence();
   });
 
@@ -199,6 +200,49 @@ describe('Mesh sort', () => {
     render(mesh.render(rows[0]));
     const sorted = [...rows].sort(mesh.sort);
     expect(sorted.map(p => p.metadata.name)).toEqual(['in', 'out']);
+  });
+
+  it('orders Pods by the note their badge shows in place of the mode', () => {
+    const mesh = column('headlamp-pods');
+    const withStatus = (p: ReturnType<typeof pod>, status: object) => {
+      p.jsonData.status = status;
+      p.status = status;
+      return p;
+    };
+    const rows = [
+      pod('out', 'plain'),
+      withStatus(pod('starting', 'plain'), { phase: 'Pending' }),
+      withStatus(pod('done', 'plain'), { phase: 'Succeeded' }),
+      pod('in', 'mesh'),
+    ];
+    render(mesh.render(rows[0]));
+    const sorted = [...rows].sort(mesh.sort);
+    // Ambient, Finished, Not started, Out of mesh.
+    expect(sorted.map(p => p.metadata.name)).toEqual(['in', 'done', 'starting', 'out']);
+  });
+
+  it('orders an enrolled Pod with no ztunnel after the Ambient ones', () => {
+    scope.clusters = ['a', 'b'];
+    lists.Namespace.push(ns('mesh', { 'istio.io/dataplane-mode': 'ambient' }, 'b'));
+    ztunnel.mockImplementation(((cluster?: string) =>
+      cluster === 'b' ? 'found' : 'missing') as any);
+    const mesh = column('headlamp-pods');
+    const rows = [pod('stranded', 'mesh', 'a'), pod('captured', 'mesh', 'b')];
+    rows.forEach(row => render(mesh.render(row)));
+    // Ambient, then Ambient, no ztunnel.
+    expect([...rows].sort(mesh.sort).map(p => p.metadata.name)).toEqual(['captured', 'stranded']);
+  });
+
+  it('orders an enrolled workload with no ztunnel after the Ambient ones', () => {
+    scope.clusters = ['a', 'b'];
+    lists.Namespace.push(ns('mesh', { 'istio.io/dataplane-mode': 'ambient' }, 'b'));
+    ztunnel.mockImplementation(((cluster?: string) =>
+      cluster === 'b' ? 'found' : 'missing') as any);
+    const mesh = column('headlamp-workloads');
+    const rows = [workload('stranded', 'mesh'), { ...workload('captured', 'mesh'), cluster: 'b' }];
+    lists.Pod = [pod('stranded', 'mesh', 'a'), pod('captured', 'mesh', 'b')];
+    rows.forEach(row => render(mesh.render(row)));
+    expect([...rows].sort(mesh.sort).map(w => w.metadata.name)).toEqual(['captured', 'stranded']);
   });
 
   // A sort compares each row many times; a workload's badge scans every pod.

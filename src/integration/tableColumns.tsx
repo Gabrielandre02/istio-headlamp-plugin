@@ -13,6 +13,7 @@ import { MESH_STYLE, MeshBadge } from '../components/common/Badges';
 import { useSidecarInjectors } from '../lib/injection';
 import {
   ambientCaptureOf,
+  meshBadgeText,
   MeshState,
   namespaceOf,
   podMeshState,
@@ -21,7 +22,7 @@ import {
   workloadPods,
 } from '../lib/mesh';
 import { readFor, requestOf } from '../lib/readScope';
-import { useSharedZtunnelPresence } from '../lib/sharedZtunnelPresence';
+import { useReadZtunnelPresence, useSharedZtunnelPresence } from '../lib/sharedZtunnelPresence';
 import { useCoveredList, useReadScope } from '../lib/useReadScope';
 import type { ZtunnelPresence } from '../lib/ztunnelPresence';
 
@@ -87,13 +88,22 @@ function usePublish(table: Table, cluster: string, data: object) {
   useEffect(() => () => void sortData[table].delete(cluster), [table, cluster]);
 }
 
+/**
+ * The sort also needs the ztunnel presence the enrolled cells read. Only the
+ * readers follow it, so a change does not redraw every row.
+ */
+function useWithZtunnel<T extends object>(cluster: string, data: T): T & SortZtunnel {
+  const ztunnel = useReadZtunnelPresence(cluster);
+  return useMemo(() => ({ ...data, ztunnel }), [data, ztunnel]);
+}
+
 function PodSortData({ cluster }: { cluster: string }) {
-  usePublish('pods', cluster, usePodData(cluster));
+  usePublish('pods', cluster, useWithZtunnel(cluster, usePodData(cluster)));
   return null;
 }
 
 function WorkloadSortData({ cluster }: { cluster: string }) {
-  usePublish('workloads', cluster, useWorkloadData(cluster));
+  usePublish('workloads', cluster, useWithZtunnel(cluster, useWorkloadData(cluster)));
   return null;
 }
 
@@ -113,6 +123,11 @@ function SortData({ table }: { table: Table }) {
 interface PodData {
   namespaces: KubeObject[] | null;
   injectors: ReturnType<typeof useSidecarInjectors>;
+}
+
+/** The ztunnel presence as the enrolled rows on screen read it, for the sort. */
+interface SortZtunnel {
+  ztunnel?: ZtunnelPresence;
 }
 
 function usePodData(cluster: string): PodData {
@@ -168,7 +183,7 @@ function useWorkloadData(cluster: string): WorkloadData {
  * A workload row's badge from the lists its cell reads, or null for "—". An
  * enrolled workload's badge also depends on ztunnel, which the cell adds.
  */
-function workloadState(workload: KubeObject, d: WorkloadData) {
+function workloadState(workload: KubeObject, d: WorkloadData & SortZtunnel) {
   const ns = namespaceOf(workload, d.namespaces) as any;
   const [pods] = d.podQuery;
   const [replicaSets] = d.replicaSetQuery;
@@ -197,7 +212,7 @@ function workloadState(workload: KubeObject, d: WorkloadData) {
   const result = (state: MeshState | null, enrolled = false) => ({ state, own, ns, enrolled });
   if (unsure > 0) return result(unsureOwnerState(unsure, replicaSetRead === 'loading'));
   if (own.some(pod => ambientCaptureOf(pod) === 'enabled')) {
-    return result(workloadMeshState(own, ns, d.injectors) ?? null, true);
+    return result(workloadMeshState(own, ns, d.injectors, d.ztunnel) ?? null, true);
   }
   const state = pods && workloadMeshState(own, ns, d.injectors);
   if (state) return result(state);
@@ -254,6 +269,10 @@ function WorkloadMeshCell({ workload }: { workload: KubeObject }) {
  * shortcut: Headlamp re-sorts only when the rows, the columns or the sort
  * change, so a Namespace or injector change alone shows in the next sort;
  * a plugin has no way to ask the table to sort again.
+ *
+ * shortcut: ztunnel presence is read only by enrolled rows on screen, so with
+ * none on screen a row with no ztunnel sorts as plain Ambient; reading it for
+ * every cluster would cost a request on clusters with no ambient pods.
  */
 const labels = new WeakMap<object, WeakMap<object, string>>();
 
@@ -270,7 +289,10 @@ function sortByLabel<T extends object>(
     let label = byItem.get(item);
     if (label === undefined) {
       const state = stateOf(item, data);
-      byItem.set(item, (label = state ? MESH_STYLE[state.mode].label : '—'));
+      byItem.set(
+        item,
+        (label = state ? meshBadgeText(state, MESH_STYLE[state.mode].label).label : '—')
+      );
     }
     return label;
   };
@@ -306,7 +328,12 @@ export const meshColumnsProcessor = {
     if (id === 'headlamp-pods') {
       return insertBeforeAge(
         columns,
-        meshColumn(item => <PodMeshCell pod={item} />, sortByLabel<PodData>('pods', podState))
+        meshColumn(
+          item => <PodMeshCell pod={item} />,
+          sortByLabel<PodData & SortZtunnel>('pods', (pod, d) =>
+            podState(pod, d, ambientCaptureOf(pod) === 'enabled' ? d.ztunnel : undefined)
+          )
+        )
       );
     }
     if (id === 'headlamp-workloads') {
@@ -314,7 +341,7 @@ export const meshColumnsProcessor = {
         columns,
         meshColumn(
           item => <WorkloadMeshCell workload={item} />,
-          sortByLabel<WorkloadData>('workloads', (w, d) => workloadState(w, d).state)
+          sortByLabel<WorkloadData & SortZtunnel>('workloads', (w, d) => workloadState(w, d).state)
         )
       );
     }
