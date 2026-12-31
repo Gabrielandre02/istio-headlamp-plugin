@@ -5,6 +5,7 @@ import {
   serviceEntrySelector,
   serviceEntryWarning,
 } from '../lib/analyze';
+import { sidecarOutboundMode } from '../lib/meshConfigParse';
 import { ENVOYFILTER_VERSIONS, NETWORKING_VERSIONS, PROXYCONFIG_VERSIONS } from './apiVersions';
 import { IstioObject } from './base';
 import {
@@ -162,8 +163,9 @@ export class Sidecar extends IstioObject<SidecarSpec> {
   static apiVersion = NETWORKING_VERSIONS;
   static urlSegment = 'sidecars';
 
+  /** Unset, Istio takes the mesh's policy, so the list cannot name it. */
   get outboundMode(): string {
-    return this.spec.outboundTrafficPolicy?.mode ?? 'ALLOW_ANY (default)';
+    return sidecarOutboundMode(this.spec.outboundTrafficPolicy) ?? 'mesh default';
   }
 }
 

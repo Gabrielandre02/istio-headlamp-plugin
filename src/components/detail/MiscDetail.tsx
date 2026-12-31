@@ -1,6 +1,7 @@
 import { SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Typography } from '@mui/material';
 import { ReactNode } from 'react';
+import { meshOutboundMode, sidecarOutboundMode } from '../../lib/meshConfigParse';
 import { WasmPlugin } from '../../resources/extensions';
 import { Gateway, Sidecar } from '../../resources/networking';
 import { Telemetry } from '../../resources/telemetry';
@@ -9,6 +10,7 @@ import { HostList } from '../common/HostLink';
 import { InlineSpec } from '../common/InlineSpec';
 import { ChipList, ConfigWarning, LabelPairs, Row } from '../common/SpecSection';
 import { SpecTree } from '../common/SpecTree';
+import { MeshDefault } from './MeshDefault';
 import { Mono, SpecTable } from './Table';
 
 /* ------------------------------ Gateway (networking.istio.io) ------------------------------ */
@@ -78,7 +80,15 @@ export function gatewaySections(gw: Gateway): ReactNode[] {
 
 export function sidecarHeaderInfo(sc: Sidecar): Row[] {
   return [
-    { name: 'Outbound traffic policy', value: <Mono>{sc.outboundMode}</Mono>, hideIfEmpty: false },
+    {
+      name: 'Outbound traffic policy',
+      value: sc.spec.outboundTrafficPolicy ? (
+        <Mono>{sidecarOutboundMode(sc.spec.outboundTrafficPolicy)}</Mono>
+      ) : (
+        <MeshDefault cluster={sc.cluster} valueOf={meshOutboundMode} />
+      ),
+      hideIfEmpty: false,
+    },
     { name: 'Egress listeners', value: String(sc.spec.egress?.length ?? 0), hideIfEmpty: false },
     { name: 'Ingress listeners', value: String(sc.spec.ingress?.length ?? 0), hideIfEmpty: false },
   ];

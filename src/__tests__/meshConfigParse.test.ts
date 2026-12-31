@@ -3,6 +3,8 @@ import {
   agreedMeshRoot,
   meshDefaultMissingText,
   meshDefaultScopeText,
+  meshExportTo,
+  meshOutboundMode,
   meshRootNamespace,
   meshRootsAgree,
   meshRootVerdict,
@@ -10,6 +12,7 @@ import {
   pickMeshConfigMap,
   rootElsewhere,
   rootUnconfirmedWhy,
+  sidecarOutboundMode,
 } from '../lib/meshConfigParse';
 
 const cm = (name: string, mesh?: string) => ({
@@ -573,5 +576,45 @@ describe('rootUnconfirmedWhy', () => {
     expect(rootUnconfirmedWhy('known')).toBe(
       'mesh config not readable, its revisions disagree, or a shared mesh config may set the root'
     );
+  });
+});
+
+describe('meshOutboundMode', () => {
+  it("takes the mesh's policy", () => {
+    expect(meshOutboundMode({ outboundTrafficPolicy: { mode: 'REGISTRY_ONLY' } })).toBe(
+      'REGISTRY_ONLY'
+    );
+  });
+
+  it("falls back to Istio's ALLOW_ANY", () => {
+    expect(meshOutboundMode({})).toBe('ALLOW_ANY');
+    expect(meshOutboundMode({ outboundTrafficPolicy: {} })).toBe('ALLOW_ANY');
+  });
+});
+
+describe('meshExportTo', () => {
+  const mesh = {
+    defaultVirtualServiceExportTo: ['.'],
+    defaultDestinationRuleExportTo: ['istio-system'],
+    defaultServiceExportTo: ['.', 'shared'],
+  };
+
+  it("takes the mesh's default for each kind", () => {
+    expect(meshExportTo(mesh, 'VirtualService')).toEqual(['.']);
+    expect(meshExportTo(mesh, 'DestinationRule')).toEqual(['istio-system']);
+    expect(meshExportTo(mesh, 'ServiceEntry')).toEqual(['.', 'shared']);
+  });
+
+  it('falls back to every namespace', () => {
+    expect(meshExportTo({}, 'VirtualService')).toEqual(['*']);
+    expect(meshExportTo({ defaultServiceExportTo: [] }, 'ServiceEntry')).toEqual(['*']);
+  });
+});
+
+describe('sidecarOutboundMode', () => {
+  it("is the Sidecar's mode, REGISTRY_ONLY when it sets the policy with no mode", () => {
+    expect(sidecarOutboundMode({ mode: 'ALLOW_ANY' })).toBe('ALLOW_ANY');
+    expect(sidecarOutboundMode({})).toBe('REGISTRY_ONLY');
+    expect(sidecarOutboundMode(undefined)).toBeUndefined();
   });
 });

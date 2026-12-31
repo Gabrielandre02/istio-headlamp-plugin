@@ -444,3 +444,38 @@ export function meshDefaultScopeText(found: MeshDefaultSource): string {
   if ('caveat' in readers) return readers.caveat;
   return `These apply to ${readers.proxies} unless a ProxyConfig below overrides them${readers.note}.`;
 }
+
+/**
+ * The outbound traffic policy a Sidecar sets, or undefined when it sets none.
+ * Set with no mode, it is the enum's zero, REGISTRY_ONLY (sidecar.proto).
+ */
+export function sidecarOutboundMode(policy: { mode?: string } | undefined): string | undefined {
+  return policy ? policy.mode ?? 'REGISTRY_ONLY' : undefined;
+}
+
+/**
+ * The outbound traffic policy of a Sidecar that sets none: the mesh's, else
+ * Istio's own ALLOW_ANY (pilot/pkg/model/sidecar.go).
+ */
+export function meshOutboundMode(mesh: Record<string, unknown>): string {
+  const policy = mesh.outboundTrafficPolicy as { mode?: string } | undefined;
+  return policy?.mode ?? 'ALLOW_ANY';
+}
+
+const DEFAULT_EXPORT_TO = {
+  VirtualService: 'defaultVirtualServiceExportTo',
+  DestinationRule: 'defaultDestinationRuleExportTo',
+  ServiceEntry: 'defaultServiceExportTo',
+} as const;
+
+/**
+ * The exportTo of a resource that sets none: the mesh's default for its kind,
+ * else every namespace (pilot/pkg/model/push_context.go).
+ */
+export function meshExportTo(
+  mesh: Record<string, unknown>,
+  kind: keyof typeof DEFAULT_EXPORT_TO
+): string[] {
+  const value = mesh[DEFAULT_EXPORT_TO[kind]];
+  return Array.isArray(value) && value.length > 0 ? (value as string[]) : ['*'];
+}

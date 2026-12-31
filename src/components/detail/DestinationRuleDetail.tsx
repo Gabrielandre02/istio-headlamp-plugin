@@ -1,6 +1,7 @@
 import { SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Box, Typography } from '@mui/material';
 import { ReactNode } from 'react';
+import { meshExportTo } from '../../lib/meshConfigParse';
 import { describeExportTo } from '../../resources/base';
 import { DestinationRule } from '../../resources/networking';
 import { TrafficPolicy } from '../../resources/types';
@@ -9,6 +10,7 @@ import { HostLink } from '../common/HostLink';
 import { InlineSpec } from '../common/InlineSpec';
 import { ChipList, LabelPairs, Row, SpecSection } from '../common/SpecSection';
 import { SpecTree } from '../common/SpecTree';
+import { MeshDefault } from './MeshDefault';
 import { Mono, SpecTable } from './Table';
 
 export function destinationRuleHeaderInfo(dr: DestinationRule): Row[] {
@@ -33,7 +35,17 @@ export function destinationRuleHeaderInfo(dr: DestinationRule): Row[] {
       name: 'Subsets',
       value: dr.subsetNames.length > 0 ? <ChipList items={dr.subsetNames} /> : undefined,
     },
-    { name: 'Export to', value: describeExportTo(dr.spec.exportTo) },
+    {
+      name: 'Export to',
+      value: dr.spec.exportTo?.length ? (
+        describeExportTo(dr.spec.exportTo)
+      ) : (
+        <MeshDefault
+          cluster={dr.cluster}
+          valueOf={mesh => describeExportTo(meshExportTo(mesh, 'DestinationRule'))}
+        />
+      ),
+    },
   ];
 }
 

@@ -1,6 +1,7 @@
 import { SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Box, Chip, Typography } from '@mui/material';
 import { ReactNode } from 'react';
+import { meshExportTo } from '../../lib/meshConfigParse';
 import { describeHttpMatch, MatchContext } from '../../lib/virtualServiceMatch';
 import { describeDestinationShares } from '../../lib/virtualServiceWeights';
 import { describeExportTo } from '../../resources/base';
@@ -10,6 +11,7 @@ import { HostLink, HostList } from '../common/HostLink';
 import { InlineSpec } from '../common/InlineSpec';
 import { ChipList, Row } from '../common/SpecSection';
 import { itemPath } from '../common/SpecTree';
+import { MeshDefault } from './MeshDefault';
 import { Mono, SpecTable } from './Table';
 
 export function virtualServiceHeaderInfo(vs: VirtualService): Row[] {
@@ -32,7 +34,17 @@ export function virtualServiceHeaderInfo(vs: VirtualService): Row[] {
       hideIfEmpty: false,
     },
     { name: 'Routes', value: `${vs.routeCount} (${describeRouteKinds(vs)})`, hideIfEmpty: false },
-    { name: 'Export to', value: describeExportTo(vs.spec.exportTo) },
+    {
+      name: 'Export to',
+      value: vs.spec.exportTo?.length ? (
+        describeExportTo(vs.spec.exportTo)
+      ) : (
+        <MeshDefault
+          cluster={vs.cluster}
+          valueOf={mesh => describeExportTo(meshExportTo(mesh, 'VirtualService'))}
+        />
+      ),
+    },
   ];
 }
 

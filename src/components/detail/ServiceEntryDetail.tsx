@@ -1,11 +1,13 @@
 import { SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import { Typography } from '@mui/material';
 import { ReactNode } from 'react';
+import { meshExportTo } from '../../lib/meshConfigParse';
 import { describeExportTo } from '../../resources/base';
 import { ServiceEntry } from '../../resources/networking';
 import { EnumChip } from '../common/Badges';
 import { HostList } from '../common/HostLink';
 import { ChipList, ConfigWarning, LabelPairs, Row } from '../common/SpecSection';
+import { MeshDefault } from './MeshDefault';
 import { Mono, SpecTable } from './Table';
 
 export function serviceEntryHeaderInfo(se: ServiceEntry): Row[] {
@@ -36,7 +38,17 @@ export function serviceEntryHeaderInfo(se: ServiceEntry): Row[] {
       name: 'Addresses (VIPs)',
       value: se.spec.addresses?.length ? <ChipList items={se.spec.addresses} /> : undefined,
     },
-    { name: 'Export to', value: describeExportTo(se.spec.exportTo) },
+    {
+      name: 'Export to',
+      value: se.spec.exportTo?.length ? (
+        describeExportTo(se.spec.exportTo)
+      ) : (
+        <MeshDefault
+          cluster={se.cluster}
+          valueOf={mesh => describeExportTo(meshExportTo(mesh, 'ServiceEntry'))}
+        />
+      ),
+    },
   ];
 }
 
